@@ -8,6 +8,11 @@ app:
 # ──────────────────────────────────────────────
 # AI 服务配置
 # ──────────────────────────────────────────────
+# ⚠️ 注意：下面的 provider / model / base_url 只是**模板默认值**，不是实际调用配置。
+# 真正的调用由 src/core/llm_router.py 的 Provider 链决定，按任务难度分层
+# （deep / standard / light）的档位与模型映射见 src/core/llm_task_tier.py。
+# 配置页展示的"实际生效 AI 路由"来自 GET /api/config/settings 的 ai_runtime 字段
+# （只读，不回写本文件）。改这里不会改变线上实际使用的模型。
 ai:
   provider: openai                    # openai / azure / zhipu / agnes / ollama
   model: gpt-4o                      # 主模型

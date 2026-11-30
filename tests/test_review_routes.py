@@ -44,7 +44,12 @@ _SAMPLE_BOARD = {
 
 def test_review_board_endpoint(client, monkeypatch):
     from web.routes import review as review_route
-    monkeypatch.setattr(review_route, "build_review_board", lambda date=None: _SAMPLE_BOARD)
+    # P0(2026-11-30)契约变更：路由改为把 deadline_s 传给 build_review_board，
+    # 这里的假实现必须接受该关键字参数（否则测不出超时/部分就绪路径）。
+    monkeypatch.setattr(
+        review_route, "build_review_board",
+        lambda date=None, deadline_s=None: _SAMPLE_BOARD,
+    )
     response = client.get("/api/review/board")
     assert response.status_code == 200
     body = response.json()

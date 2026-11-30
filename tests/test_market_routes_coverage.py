@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import types
+from datetime import date, timedelta
 from unittest.mock import AsyncMock
 
 import pandas as pd
@@ -162,8 +163,28 @@ class TestFundRoutes:
         assert resp.json()["data"] == []
 
     def test_fund_history_akshare_period_filter(self, client, monkeypatch):
+        """周期过滤:近 30 天内保留、窗口外丢弃。
+
+        2026-11-30 修复日期腐化:原用例把样例净值日期写死成 2026-10-27~29,
+        而 `period=1m` 的过滤是"now − 30 天"。日期一过窗口,这个用例就与产品代码
+        无关地开始失败(实测 2026-11-30 期望 3 条、实得 0 条)。
+
+        现在改为相对 `date.today()` 生成 —— 窗口随"今天"一起漂移,断言意图不变:
+        - today−400(窗口外)必须被丢掉;
+        - today−15 / today−10 / today−5(窗口内)必须保留且按时间升序计算涨跌幅。
+        样本仍按时间升序排列,因为 `change_pct` 依赖"上一行净值"。
+        """
+        today = date.today()
+        out_of_window = today - timedelta(days=400)   # 远超 1m 的 30 天窗口
+        in_window = [today - timedelta(days=d) for d in (15, 10, 5)]
+
+        # 自证不腐化:窗口内的三个日期必须真的落在 30 天窗口里(留足余量)
+        assert all(0 <= (today - d).days < 30 for d in in_window)
+        assert (today - out_of_window).days >= 30
+
         df = _fake_ak_nav_df(
-            [("2020-01-01", 1.0), ("2026-10-27", 1.1), ("2026-10-28", 1.2), ("2026-10-29", 1.3)]
+            [(out_of_window.isoformat(), 1.0)]
+            + [(d.isoformat(), nav) for d, nav in zip(in_window, (1.1, 1.2, 1.3))]
         )
         monkeypatch.setattr(market, "_HAS_AKSHARE", True)
         monkeypatch.setattr(
@@ -171,12 +192,12 @@ class TestFundRoutes:
         )
         resp = client.get("/api/market/fund_history", params={"code": "161725", "period": "1m"})
         data = resp.json()["data"]
-        # 2020 年的行被周期过滤掉,只保留近 30 天
+        # 窗口外的行被周期过滤掉,只保留近 30 天
         assert len(data) == 3
         # 首行无前值 → change_pct 为 0,后续行按前一日净值算涨跌幅
         assert data[0]["change_pct"] == 0.0
         assert data[1]["change_pct"] == pytest.approx(9.09)
-        assert data[-1]["date"] == "2026-10-29"
+        assert data[-1]["date"] == in_window[-1].isoformat()
 
     def test_fund_history_empty_uses_tencent_fallback(self, client, monkeypatch):
         monkeypatch.setattr(market, "_HAS_AKSHARE", True)

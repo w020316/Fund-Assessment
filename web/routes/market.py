@@ -90,6 +90,63 @@ def _code_strict(code: str = Query(..., description="股票代码")) -> str:
     return code
 
 
+# python 的 `_` 作为依赖参数名只表示"这一项不参与业务逻辑"，FastAPI 仍会执行它。
+# 白名单按**端点**收敛，不做全站铺开：全站严格校验会打断既有客户端（比如前端
+# cache-buster 用的 `_t=1`），只挂 K 线/缠论/信号这三个本次修复涉及的端点。
+#
+# 2026-11-30 收口：白名单必须按**端点**拆分，不能三端点共用一份。
+# `limit` 只是 stock_kline 的 `count` 兼容别名，chanlun / signals 的入参里**没有**
+# 它 —— 共用白名单会让 `?limit=3` 被放行、然后被 FastAPI 静默丢弃，正好是本类
+# 缺陷（静默忽略）的翻版，只是换了个端点。
+_KLINE_QUERY_WHITELIST: frozenset[str] = frozenset(
+    {"code", "period", "count", "limit", "refresh", "_t", "_", "token"}
+)
+# chanlun / signals 的真实入参：code(depends) + period + count，外加前端
+# cache-buster（`_t`）与 `token` / `_` / `refresh` 这些已知通用参数。
+_CHANLUN_QUERY_WHITELIST: frozenset[str] = frozenset(
+    {"code", "period", "count", "refresh", "_t", "_", "token"}
+)
+_SIGNALS_QUERY_WHITELIST: frozenset[str] = frozenset(
+    {"code", "period", "count", "refresh", "_t", "_", "token"}
+)
+
+
+def _reject_unknown_query_for(allowed: frozenset[str]):
+    """工厂：为单个端点生成"未知查询参数 → 400"的依赖（C-06，2026-11-30）。
+
+    根因：FastAPI 默认忽略未声明的 query 参数，调用方传 `limit=3`（并不存在的
+    参数名）既不报错也不生效，前端以为"取了 3 条"而实际拿到 120 条 —— 静默错误
+    比 400 危险得多。这里显式拒绝，并回传**该端点**允许的参数集合，便于调用方自查。
+
+    Args:
+        allowed: 该端点接受的全部查询参数名（必须与函数签名逐一对应）。
+
+    Returns:
+        可直接用于 ``Depends(...)`` 的依赖函数。
+    """
+
+    def _reject_unknown_query(request: Request) -> None:
+        """校验查询参数；有未知项则抛 400。"""
+        unknown = sorted({k for k in request.query_params.keys() if k not in allowed})
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "UNKNOWN_QUERY_PARAM",
+                    "message": f"不支持的查询参数: {', '.join(unknown)}",
+                    "allowed": sorted(allowed),
+                },
+            )
+
+    return _reject_unknown_query
+
+
+# 三个端点各自的依赖实例（在模块加载时绑定好白名单，避免每次请求重复构造）。
+_reject_kline_query = _reject_unknown_query_for(_KLINE_QUERY_WHITELIST)
+_reject_chanlun_query = _reject_unknown_query_for(_CHANLUN_QUERY_WHITELIST)
+_reject_signals_query = _reject_unknown_query_for(_SIGNALS_QUERY_WHITELIST)
+
+
 # mootdx 是常驻 socket 客户端, 挂起时 to_thread 会占用默认执行器线程且不可取消;
 # 与 strategy.py 扫描端点同款: 专用 2 线程池 + wait_for, 把挂起面封顶在池内(S9-01)。
 _KLINE_POOL_SIZE = 2
@@ -375,17 +432,57 @@ async def stock_realtime(codes: str = Query(..., max_length=200, description="�
 
 @router.get("/stock_kline")
 async def stock_kline(
+    request: Request,
     code: str = Query(..., description="股票代码"),
-    period: str = Query("daily", description="周期: daily/weekly/monthly"),
-    count: int = Query(120, ge=1, le=500, description="返回条数(最大500)"),
+    period: str = Query("daily", pattern="^(daily|weekly|monthly)$", description="周期: daily/weekly/monthly"),
+    count: int | None = Query(None, ge=1, le=500, description="返回条数(最大500)"),
+    limit: int | None = Query(None, ge=1, le=500, description="count 的兼容别名"),
+    _: None = Depends(_reject_kline_query),
 ):
-    cache_key = f"market:stock_kline:{code}:{period}:{count}"
+    """个股 K 线。
+
+    C-06(2026-11-30)：原 `count: int = Query(120)` 会静默忽略调用方传的 `limit=3`
+    ——不报错也不生效，前端以为拿到了 3 条。现在 `limit` 是显式别名：
+    只传一个就用它；都传且不一致 → 400；未知查询参数 → 400（见
+    ``_reject_unknown_query_for`` / ``_KLINE_QUERY_WHITELIST``）。
+    """
+    # 解析条数：都没传→120；只传一个→用它；都传且不等→400 conflict
+    if count is not None and limit is not None:
+        if count != limit:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "PARAM_CONFLICT",
+                    "message": f"count 与 limit 不一致(count={count}, limit={limit}),请只传一个",
+                    "retryable": False,
+                },
+            )
+        resolved_count = count
+        limit_alias_used = False
+    elif count is not None:
+        resolved_count = count
+        limit_alias_used = False
+    elif limit is not None:
+        resolved_count = limit
+        limit_alias_used = True
+    else:
+        resolved_count = 120
+        limit_alias_used = False
+    length_extra = {"limit_alias_used": limit_alias_used}
+
+    cache_key = f"market:stock_kline:{code}:{period}:{resolved_count}"
     cached = cache.get(cache_key)
     if cached is not None:
-        return {"data": cached, "_meta": _build_meta("multi", cached=True)}
+        return {
+            "data": cached,
+            "_meta": _build_meta(
+                "multi", cached=True,
+                extra={"count": len(cached or []), **length_extra},
+            ),
+        }
     # P1 修复(2026-08-01):整个函数体包裹,确保数据源/模型构造/cache.set 异常也返回空数据而非 500
     try:
-        data = await asyncio.to_thread(ds2.get_kline_mootdx, code, period=period, count=count)
+        data = await asyncio.to_thread(ds2.get_kline_mootdx, code, period=period, count=resolved_count)
         result: list[KlineItem] = []
         for item in data:
             result.append(KlineItem(
@@ -401,12 +498,26 @@ async def stock_kline(
         quality_score = 80.0
         if result:
             validator = get_data_validator()
-            vr = validator.validate_kline([r.model_dump() for r in result], expected_count=count)
+            vr = validator.validate_kline([r.model_dump() for r in result], expected_count=resolved_count)
             quality_score = vr.quality_score
-        return {"data": result, "_meta": _build_meta("multi", cached=False, quality_score=quality_score)}
+        return {
+            "data": result,
+            "_meta": _build_meta(
+                "multi", cached=False, quality_score=quality_score,
+                extra={"count": len(result), **length_extra},
+            ),
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning(f"stock_kline failed: {e}")
-        return {"data": [], "_meta": _build_meta("multi", cached=False, quality_score=0.0)}
+        return {
+            "data": [],
+            "_meta": _build_meta(
+                "multi", cached=False, quality_score=0.0,
+                extra={"count": 0, **length_extra},
+            ),
+        }
 
 
 @router.get("/chanlun")
@@ -414,8 +525,14 @@ async def chanlun_structure(
     code: str = Depends(_code_strict),
     period: str = Query("daily", pattern="^(daily|weekly|monthly)$", description="周期"),
     count: int = Query(180, ge=60, le=500, description="K 线条数"),
+    _: None = Depends(_reject_chanlun_query),
 ):
-    """简化缠论结构：分型 / 笔 / 中枢 / MACD 面积背驰 / 买卖点观察。"""
+    """简化缠论结构：分型 / 笔 / 中枢 / MACD 面积背驰 / 买卖点观察。
+
+    注意：本端点**没有** `limit` 参数（它只是 stock_kline 的 count 别名），
+    因此 `?limit=3` 会被 ``_CHANLUN_QUERY_WHITELIST`` 判为未知参数返回 400，
+    而不是放行后静默忽略。
+    """
     cache_key = f"market:chanlun:{code}:{period}:{count}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -450,8 +567,13 @@ async def stock_signals(
     code: str = Depends(_code_strict),
     period: str = Query("daily", pattern="^(daily|weekly|monthly)$", description="周期"),
     count: int = Query(180, ge=60, le=500, description="K 线条数"),
+    _: None = Depends(_reject_signals_query),
 ):
-    """个股多信号扫描（规则引擎，不含 LLM）。"""
+    """个股多信号扫描（规则引擎，不含 LLM）。
+
+    注意：本端点**没有** `limit` 参数（它只是 stock_kline 的 count 别名），
+    因此 `?limit=3` 会被 ``_SIGNALS_QUERY_WHITELIST`` 判为未知参数返回 400。
+    """
     cache_key = f"market:signals:{code}:{period}:{count}"
     cached = cache.get(cache_key)
     if cached is not None:
@@ -1840,15 +1962,56 @@ async def northbound():
         }
 
 
+def _sentiment_quality(data: dict | None, cached: bool) -> tuple[float, dict]:
+    """市场情绪质量分（A-10，2026-11-30）。
+
+    根因：`market_sentiment()` 无论数据如何都 `_build_meta("mixed", ...)` →
+    缓存 100 / 新鲜 80。走指数代理（`basis=index_proxy`，涨跌家数全 None）时
+    仍 `degraded=false`，用户把"指数推断的情绪"当成"全市场涨跌统计"；
+    同类降级的 margin 却报 0 分 —— 同一种"数据没拿到"在不同端点口径不一致。
+
+    口径：
+    - counts 可用且 basis=="counts" → 100(cached)/95(fresh)
+    - 指数代理 / 部分样本 / 家数不可用 → 55（<70 → degraded）
+    - 其余（空 payload / 无结论）→ 0
+    """
+    data = data or {}
+    basis = str(data.get("basis") or "unavailable")
+    counts_basis = str(data.get("counts_basis") or "unavailable")
+    counts_available = data.get("counts_available") is True
+    extra = {
+        "sentiment_basis": basis,
+        "counts_basis": counts_basis,
+        "counts_available": counts_available,
+    }
+    label = str(data.get("sentiment") or "--")
+    if counts_available and basis == "counts":
+        return (100.0 if cached else 95.0), extra
+    if basis in {"index_proxy", "partial_sample"}:
+        return 55.0, extra
+    if not counts_available and label not in {"--", "", "None"}:
+        # 家数不可用但至少拿到了情绪标签（例如只有指数结论）：降级，绝不能给 80/100
+        return 55.0, extra
+    return 0.0, extra
+
+
 @router.get("/market_sentiment")
 async def market_sentiment():
     cache_key = "market:market_sentiment"
     cached = cache.get(cache_key)
     if cached is not None:
-        return {"data": cached, "_meta": _build_meta("mixed", cached=True)}
+        quality, extra = _sentiment_quality(cached, cached=True)
+        return {
+            "data": cached,
+            "_meta": _build_meta("mixed", cached=True, quality_score=quality, extra=extra),
+        }
     data = await asyncio.to_thread(ds2.get_market_sentiment)
     cache.set(cache_key, data)
-    return {"data": data, "_meta": _build_meta("mixed", cached=False)}
+    quality, extra = _sentiment_quality(data, cached=False)
+    return {
+        "data": data,
+        "_meta": _build_meta("mixed", cached=False, quality_score=quality, extra=extra),
+    }
 
 
 @router.get("/market_wide_stats")

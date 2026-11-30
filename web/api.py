@@ -1,7 +1,11 @@
+import asyncio
 import os
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
@@ -81,9 +85,51 @@ async def lifespan(_app: FastAPI):
     # prediction.db 启动维护(建表 + 保留清理;失败仅告警)
     _prediction_startup_maintenance()
 
+    # P0(2026-11-30)：复盘看板启动预热（daemon 线程，绝不阻塞启动）。
+    # 冷启动首个 /api/review/board 要并行拉 5 个涨停池，akshare 单次数十秒；
+    # 启动后 5s 主动跑一次（90s deadline，比路由的 20s 宽），把模块缓存焐热，
+    # 用户第一次打开复盘页时就走"缓存命中"路径。
+    _start_review_warmup()
+
     yield
 
     app_state.clear()
+
+
+def _start_review_warmup() -> None:
+    """启动后台预热复盘看板（daemon 线程，失败只告警）。
+
+    守卫：
+    - ``REVIEW_WARMUP_ENABLED=0`` 关闭（线上排障时不想预热就置 0）；
+    - ``"pytest" in sys.modules`` 跳过：测试进程不应在后台打真实网络；
+    - akshare 未加载则跳过：复盘池抓取依赖 akshare，注定失败只会白占线程。
+    """
+    if os.getenv("REVIEW_WARMUP_ENABLED", "1").strip() == "0":
+        logger.info("review warmup 已按 REVIEW_WARMUP_ENABLED=0 跳过")
+        return
+    if "pytest" in sys.modules:
+        logger.info("review warmup 在测试进程跳过")
+        return
+    if not _HAS_AKSHARE:
+        logger.info("review warmup 跳过: akshare 不可用")
+        return
+
+    def _warm() -> None:
+        try:
+            time.sleep(5)
+            from src.analysis.market_review import build_review_board
+            board = build_review_board(None, deadline_s=90)
+            logger.info(
+                "review warmup 完成: available={} quality={} missing={} elapsed_ms={}".format(
+                    board.get("available"), board.get("data_quality"),
+                    board.get("missing_sections"), board.get("elapsed_ms"),
+                )
+            )
+        except Exception as e:  # noqa: BLE001 — 预热失败绝不影响主服务
+            logger.warning(f"review warmup 失败(不影响启动): {e}")
+
+    threading.Thread(target=_warm, name="review-warmup", daemon=True).start()
+    logger.info("review warmup 线程已启动(5s 后预热复盘看板)")
 
 
 def _prediction_startup_maintenance() -> None:
@@ -317,9 +363,150 @@ async def root_head():
     return Response(status_code=200)
 
 
+# ===== P1(2026-11-30)：数据源真实可用性探测 =====
+# 根因：原 /api/health 的 `akshare`/`checks.data_source` 只反映"import 成功"，
+# 而三个扫描端点在 503 SCAN_DATA_UNAVAILABLE 时 health 仍报 akshare:true ——
+# 健康页与真实取数能力脱节。这里对两个核心上游（东财/腾讯）做**浅但真实**的
+# 网络探测：各 2s 超时、总守卫 3s、60s TTL 缓存，任何异常都吞掉只记日志
+# （探活接口自己绝不能变成新的故障点）。
+_PROBE_TTL_S = 60.0
+_PROBE_TIMEOUT_S = 2.0
+_PROBE_TOTAL_GUARD_S = 3.0
+_probe_lock = threading.Lock()
+_probe_payload: dict | None = None
+_probe_at: float = 0.0
+# 有界：2 个上游各一个线程，绝不使用默认 executor（默认池被挂起任务占满会拖慢全站）
+_PROBE_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="health-probe")
+
+
+def _probe_eastmoney() -> dict:
+    """东财 push2 轻量探针：data.diff 非空即 ok。"""
+    import requests
+
+    started = time.monotonic()
+    try:
+        resp = requests.get(
+            "https://push2.eastmoney.com/api/qt/ulist.np/get",
+            params={"fltt": 2, "secids": "1.000001", "fields": "f2,f3"},
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        latency = int((time.monotonic() - started) * 1000)
+        if resp.status_code != 200:
+            return {"ok": False, "latency_ms": latency, "error": f"HTTP {resp.status_code}"}
+        diff = (resp.json() or {}).get("data", {}).get("diff")
+        if not diff:
+            return {"ok": False, "latency_ms": latency, "error": "empty data.diff"}
+        return {"ok": True, "latency_ms": latency, "error": None}
+    except Exception as e:  # noqa: BLE001 — 探针失败只记录，不冒泡
+        return {"ok": False, "latency_ms": int((time.monotonic() - started) * 1000), "error": type(e).__name__}
+
+
+def _probe_tencent() -> dict:
+    """腾讯行情轻量探针：含 v_sh000001 且 `~` 分段 ≥ 6 即 ok。"""
+    import requests
+
+    started = time.monotonic()
+    try:
+        resp = requests.get(
+            "https://qt.gtimg.cn/q=sh000001",
+            timeout=_PROBE_TIMEOUT_S,
+            headers={"Referer": "https://gu.qq.com/"},
+        )
+        latency = int((time.monotonic() - started) * 1000)
+        if resp.status_code != 200:
+            return {"ok": False, "latency_ms": latency, "error": f"HTTP {resp.status_code}"}
+        text = resp.text or ""
+        if "v_sh000001" not in text:
+            return {"ok": False, "latency_ms": latency, "error": "missing v_sh000001"}
+        # 腾讯返回 `v_sh000001="1~上证指数~000001~...";` —— 先剥掉 = 左侧与引号，
+        # 再按 `~` 分段计数；分段过少说明被网关/WAF 截断（比如只回了 HTML 片段）。
+        raw_value = text.split("=", 1)[-1].strip()
+        raw_value = raw_value.strip(";").strip('"').strip("'")
+        if len(raw_value.split("~")) < 6:
+            return {"ok": False, "latency_ms": latency, "error": "short payload"}
+        return {"ok": True, "latency_ms": latency, "error": None}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "latency_ms": int((time.monotonic() - started) * 1000), "error": type(e).__name__}
+
+
+def _probe_data_sources() -> dict:
+    """并行探测核心上游，60s TTL 缓存。
+
+    Returns:
+        {"probed_at", "cached", "sources": {"eastmoney": {...}, "tencent": {...}},
+         "status": "ok"|"partial"|"unavailable"}
+    """
+    global _probe_payload, _probe_at
+
+    now = time.time()
+    with _probe_lock:
+        cached_hit = _probe_payload is not None and (now - _probe_at) < _PROBE_TTL_S
+        if cached_hit:
+            payload = dict(_probe_payload or {})
+            payload["cached"] = True
+            return payload
+
+    sources: dict[str, dict] = {}
+    try:
+        futures = {
+            "eastmoney": _PROBE_POOL.submit(_probe_eastmoney),
+            "tencent": _PROBE_POOL.submit(_probe_tencent),
+        }
+        done, pending = wait(set(futures.values()), timeout=_PROBE_TOTAL_GUARD_S)
+        name_by_future = {future: name for name, future in futures.items()}
+        for future in done:
+            name = name_by_future[future]
+            try:
+                sources[name] = future.result(timeout=0)
+            except Exception as e:  # noqa: BLE001
+                sources[name] = {"ok": False, "latency_ms": 0, "error": type(e).__name__}
+        for future in pending:
+            # 不调 result()：探针线程不可杀，超时即判失败
+            sources[name_by_future[future]] = {
+                "ok": False, "latency_ms": int(_PROBE_TOTAL_GUARD_S * 1000), "error": "probe timeout",
+            }
+    except Exception as e:  # noqa: BLE001 — 探测框架异常也要给出可用的结构
+        logger.warning(f"health: data source probe failed: {e}")
+    for name in ("eastmoney", "tencent"):
+        sources.setdefault(name, {"ok": False, "latency_ms": 0, "error": "not probed"})
+
+    ok_count = sum(1 for info in sources.values() if info.get("ok"))
+    status = "ok" if ok_count == len(sources) else ("partial" if ok_count else "unavailable")
+    payload = {
+        "probed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "cached": False,
+        "sources": sources,
+        "status": status,
+    }
+    with _probe_lock:
+        _probe_payload = payload
+        _probe_at = time.time()
+    return dict(payload)
+
+
+def _runtime_sources_summary() -> dict:
+    """运行期数据源状态摘要（真实流量里已经断掉的源）。
+
+    `snapshot()` 会铺满全部登记源（未探测为 unknown），这里压缩成计数 + 名称列表，
+    健康页只需关心"哪些真的断了/降级了"。
+    """
+    try:
+        from src.core.data_health import snapshot
+        snap = snapshot()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"health: runtime sources snapshot failed: {e}")
+        return {"tracked": 0, "down": [], "degraded": [], "unknown": 0}
+    sources = snap.get("sources") or []
+    down = [s.get("name") for s in sources if s.get("status") == "down"]
+    degraded = [s.get("name") for s in sources if s.get("status") == "degraded"]
+    unknown = sum(1 for s in sources if s.get("status") == "unknown")
+    return {"tracked": len(sources), "down": down, "degraded": degraded, "unknown": unknown}
+
+
 @app.get("/api/health")
 async def health_check():
     from src.core.ai_service import _check_api_keys
+
     keys = _check_api_keys()
     # 返回各 key 的配置状态(布尔值,不泄露 key 本身),供前端状态展示与诊断
     has_keys = any([keys.get("ttapi"), keys.get("agnes"), keys.get("tavily"),
@@ -342,10 +529,17 @@ async def health_check():
         "data_source": bool(_HAS_AKSHARE and _HAS_CORE),
         "ai": bool(has_ai),
     }
+    # P1(2026-11-30)：真实上游探测 + 运行期断源摘要。
+    # `degraded` 只在两个核心上游**全挂**时才为 True —— 单路挂只体现在
+    # data_sources.status="partial" 里，避免一次抖动就把整站标成降级。
+    data_sources = await asyncio.to_thread(_probe_data_sources)
+    runtime_sources = _runtime_sources_summary()
     return {
         "status": "ok",
-        "degraded": not all(checks.values()),
+        "degraded": (not all(checks.values())) or data_sources["status"] == "unavailable",
         "checks": checks,
+        "data_sources": data_sources,
+        "runtime_sources": runtime_sources,
         # 部署版本(便于核对线上到底跑的哪个 commit;Render 自动注入 RENDER_GIT_COMMIT)
         "version": (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "unknown")[:7],
         "akshare": _HAS_AKSHARE,

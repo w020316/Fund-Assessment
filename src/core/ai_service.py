@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import time
 from datetime import datetime
 from typing import Any
 
@@ -89,8 +90,15 @@ def _check_api_keys() -> dict[str, bool]:
     }
 
 
-def _gather_stock_data(stock_code: str) -> dict[str, Any]:
-    """并行抓取股票分析所需的全部数据(原 11 次串行网络请求 → 并行)。"""
+def _gather_stock_data(stock_code: str, deadline: float | None = None) -> dict[str, Any]:
+    """并行抓取股票分析所需的全部数据(原 11 次串行网络请求 → 并行)。
+
+    Args:
+        stock_code: 股票代码。
+        deadline: **剩余秒数**（不是绝对时刻）。给出时透传给 ``_parallel_fetch``，
+            到点即放弃未完成的维度并记为 None；None 保持旧语义"等全部完成"
+            （既有调用方零回归）。
+    """
 
     def _try(fn, key: str) -> Any:
         try:
@@ -112,7 +120,7 @@ def _gather_stock_data(stock_code: str) -> dict[str, Any]:
         ("dragon_tiger", lambda: _try(lambda: get_dragon_tiger(), "dragon_tiger")),
         ("northbound", lambda: _try(lambda: get_northbound_flow_realtime(), "northbound")),
         ("global_news", lambda: _try(lambda: get_global_news(), "global_news")),
-    ])
+    ], deadline=deadline)
 
     data: dict[str, Any] = {}
 
@@ -507,7 +515,7 @@ def _build_analysis_prompt(stock_code: str, stock_data: dict[str, Any], search_n
     return prompt
 
 
-def _call_llm(messages: list[dict[str, str]], model: str = _DEFAULT_MODEL, temperature: float = 0.7, json_mode: bool = True, task_tier: str = "standard") -> str:
+def _call_llm(messages: list[dict[str, str]], model: str = _DEFAULT_MODEL, temperature: float = 0.7, json_mode: bool = True, task_tier: str = "standard", total_timeout: float | None = None) -> str:
     """调用LLM，优先使用多Provider路由，降级为直接TTAPI调用
 
     Args:
@@ -518,6 +526,10 @@ def _call_llm(messages: list[dict[str, str]], model: str = _DEFAULT_MODEL, tempe
         task_tier: 任务难度档位（deep / standard / light）。默认 "standard" ——
             其链恒等于路由器的 Provider 全链原序，因此**既有调用点不传该参数时
             行为与今日完全一致**（零回归，见设计 §1.1 矛盾 1）。
+        total_timeout: 本次调用的**总预算（秒）**，覆盖档位预算（deep 默认 60s）。
+            None 表示按档位解析（旧行为）；路由把整个请求的剩余预算传进来，
+            保证 LLM 不会吃掉前端 40s 的窗口（此前 deep 档 60s + 数据聚合 =
+            实测 31.5s，用户约一半概率被前端 abort）。
     """
     # 优先使用LLM Router
     try:
@@ -530,6 +542,7 @@ def _call_llm(messages: list[dict[str, str]], model: str = _DEFAULT_MODEL, tempe
                 temperature=temperature,
                 json_mode=json_mode,
                 task_tier=task_tier,
+                total_timeout=total_timeout,
             )
             logger.debug(f"LLM Router 使用 Provider: {response.provider}, 耗时: {response.latency_ms:.0f}ms")
             return response.content
@@ -932,14 +945,28 @@ def _parse_analysis_response(response_text: str, stock_code: str) -> dict[str, A
     }
 
 
-def _fallback_result(stock_code: str, reason: str) -> dict[str, Any]:
+def _fallback_result(
+    stock_code: str,
+    reason: str,
+    *,
+    error_code: str | None = None,
+    degraded_reason: str | None = None,
+) -> dict[str, Any]:
     """分析不可用时的兜底结构。
 
     阶段四修复:显式标记 degraded + error_code,让路由层可以返回 503,
     不再把"全 Provider 失败"伪装成 200 + 置信度 0%。
+
+    Args:
+        error_code: 覆盖默认错误码。默认按 reason 推断
+            （"无法获取" → DATA_UNAVAILABLE，否则 LLM_ALL_PROVIDERS_FAILED）；
+            预算不足时由调用方显式传 ``ANALYZE_TIMEOUT``。
+        degraded_reason: 覆盖 degraded_reason（默认同 reason）。
     """
     now = datetime.now().isoformat()
-    error_code = "DATA_UNAVAILABLE" if "无法获取" in reason else "LLM_ALL_PROVIDERS_FAILED"
+    resolved_code = error_code or (
+        "DATA_UNAVAILABLE" if "无法获取" in reason else "LLM_ALL_PROVIDERS_FAILED"
+    )
     # 2026-11-08：这里原本会伪造 7 条 agent_opinions（signal=NEUTRAL、confidence=0.1、
     # reasoning="[降级] ..."），让降级结果"看起来像"完整分析。当前 8 个 AI 端点都调了
     # _raise_if_degraded 把它转成 503，所以用户看不到；但任何新增端点漏掉那一行，
@@ -953,8 +980,8 @@ def _fallback_result(stock_code: str, reason: str) -> dict[str, Any]:
         "reasoning": f"[降级] {reason}，默认持有观望",
         # 阶段四:诚实失败标记(路由层据此返回 503,不返回 200+置信度0%)
         "degraded": True,
-        "error_code": error_code,
-        "degraded_reason": reason,
+        "error_code": resolved_code,
+        "degraded_reason": degraded_reason or reason,
         "agent_opinions": fallback_opinions,
         "debate_result": {
             "topic": f"{stock_code}多空辩论",
@@ -1102,10 +1129,42 @@ def search_news(query: str) -> list[dict]:
     return []
 
 
-def analyze_stock(stock_code: str, mode: str = "deep") -> dict[str, Any]:
+# ===== P0(2026-11-30)：分析预算 =====
+# 根因：deep 档 LLM 预算 60s，加上前置 12 路数据聚合与新闻检索都不计入预算，
+# 线上实测 31.5s > 前端 30s → 约一半请求被前端 abort（后端仍在跑，白烧额度）。
+# 现在路由把「整个请求的绝对 deadline」（time.monotonic() 基准）传进 ai_service，
+# 由这里统一换算成"数据聚合剩余秒数"与"LLM 剩余预算"。
+_GATHER_MIN_BUDGET_S = 0.5   # 聚合至少给 0.5s，否则等于直接放弃取数
+_LLM_RESERVE_S = 1.0         # 留 1s 给结果解析/组装，别把预算精确用满
+_LLM_MIN_REMAINING_S = 3.0   # 少于 3s 不硬调 LLM：必定超时，不如诚实返回降级
+
+
+def _gather_budget(deadline: float | None) -> float | None:
+    """绝对 deadline → 数据聚合剩余秒数（None = 旧语义"等全部完成"）。"""
+    if deadline is None:
+        return None
+    return max(_GATHER_MIN_BUDGET_S, deadline - time.monotonic())
+
+
+def _llm_budget(deadline: float | None) -> float | None:
+    """绝对 deadline → LLM 可用剩余预算（秒，未扣除 1s 保留值前）。"""
+    if deadline is None:
+        return None
+    return deadline - time.monotonic() - _LLM_RESERVE_S
+
+
+def analyze_stock(stock_code: str, mode: str = "deep", *, deadline: float | None = None) -> dict[str, Any]:
+    """个股分析。
+
+    Args:
+        deadline: **单调时钟绝对时刻**（``time.monotonic() + N``）。给出时：
+            数据聚合受它约束、LLM 的 total_timeout 取剩余预算；剩余 < 3s 时
+            直接返回 ``degraded=True, error_code=ANALYZE_TIMEOUT`` 的兜底结构，
+            由路由转成结构化 503（而不是 200 + 置信度 0%）。None 保持旧行为。
+    """
     logger.info(f"starting {mode} analysis for {stock_code}")
 
-    stock_data = _gather_stock_data(stock_code)
+    stock_data = _gather_stock_data(stock_code, deadline=_gather_budget(deadline))
     if not stock_data:
         logger.warning(f"no data gathered for {stock_code}")
         return _fallback_result(stock_code, "无法获取股票数据")
@@ -1132,10 +1191,23 @@ def analyze_stock(stock_code: str, mode: str = "deep") -> dict[str, Any]:
 
     try:
         # 按 mode 动态判定档位：deep → 分层链 + 60s 预算；quick → 保底全链（今日行为）
+        # 有 deadline 时用「剩余预算」收紧（deep 的 60s 会变成 ≤24s），无则 None(旧行为)
+        llm_budget = _llm_budget(deadline)
+        if llm_budget is not None and llm_budget < _LLM_MIN_REMAINING_S:
+            logger.warning(
+                f"analyze {stock_code} 预算不足: 剩余 {llm_budget:.1f}s < {_LLM_MIN_REMAINING_S}s, 不调 LLM"
+            )
+            return _fallback_result(
+                stock_code,
+                "分析预算不足(数据聚合耗时过长)",
+                error_code="ANALYZE_TIMEOUT",
+                degraded_reason="分析预算不足(数据聚合耗时过长)",
+            )
         response_text = _call_llm(
             messages,
             temperature=0.5 if mode == "deep" else 0.3,
             task_tier="deep" if mode == "deep" else "standard",
+            total_timeout=llm_budget,
         )
         result = _parse_analysis_response(response_text, stock_code)
         result = _attach_data_quality(result, stock_data)
@@ -1149,10 +1221,11 @@ def analyze_stock(stock_code: str, mode: str = "deep") -> dict[str, Any]:
         return _fallback_result(stock_code, f"AI分析失败: {e}")
 
 
-def quick_analysis(stock_code: str) -> dict[str, Any]:
+def quick_analysis(stock_code: str, *, deadline: float | None = None) -> dict[str, Any]:
+    """快速分析（结构同 analyze_stock，deadline 语义一致）。"""
     logger.info(f"starting quick analysis for {stock_code}")
 
-    stock_data = _gather_stock_data(stock_code)
+    stock_data = _gather_stock_data(stock_code, deadline=_gather_budget(deadline))
     if not stock_data:
         return _fallback_result(stock_code, "无法获取股票数据")
 
@@ -1170,7 +1243,20 @@ def quick_analysis(stock_code: str) -> dict[str, Any]:
 
     try:
         # 快速分析属"中等难度结构化抽取" → standard（显式声明，等价于默认值）
-        response_text = _call_llm(messages, temperature=0.3, task_tier="standard")
+        llm_budget = _llm_budget(deadline)
+        if llm_budget is not None and llm_budget < _LLM_MIN_REMAINING_S:
+            logger.warning(
+                f"quick_analysis {stock_code} 预算不足: 剩余 {llm_budget:.1f}s < {_LLM_MIN_REMAINING_S}s, 不调 LLM"
+            )
+            return _fallback_result(
+                stock_code,
+                "分析预算不足(数据聚合耗时过长)",
+                error_code="ANALYZE_TIMEOUT",
+                degraded_reason="分析预算不足(数据聚合耗时过长)",
+            )
+        response_text = _call_llm(
+            messages, temperature=0.3, task_tier="standard", total_timeout=llm_budget
+        )
         result = _parse_analysis_response(response_text, stock_code)
         result = _attach_data_quality(result, stock_data)
         logger.info(
@@ -1183,10 +1269,11 @@ def quick_analysis(stock_code: str) -> dict[str, Any]:
         return _fallback_result(stock_code, f"快速分析失败: {e}")
 
 
-def multi_analyze(stock_code: str, mode: str = "deep") -> dict[str, Any]:
+def multi_analyze(stock_code: str, mode: str = "deep", *, deadline: float | None = None) -> dict[str, Any]:
+    """多智能体分析（deadline 语义同 analyze_stock）。"""
     logger.info(f"starting multi-agent {mode} analysis for {stock_code}")
 
-    stock_data = _gather_stock_data(stock_code)
+    stock_data = _gather_stock_data(stock_code, deadline=_gather_budget(deadline))
     if not stock_data:
         logger.warning(f"no data gathered for {stock_code}")
         return _fallback_result(stock_code, "无法获取股票数据")
@@ -1205,10 +1292,22 @@ def multi_analyze(stock_code: str, mode: str = "deep") -> dict[str, Any]:
 
     try:
         # 按 mode 动态判定档位：deep → 分层链 + 60s 预算；否则保底全链（今日行为）
+        llm_budget = _llm_budget(deadline)
+        if llm_budget is not None and llm_budget < _LLM_MIN_REMAINING_S:
+            logger.warning(
+                f"multi_analyze {stock_code} 预算不足: 剩余 {llm_budget:.1f}s < {_LLM_MIN_REMAINING_S}s, 不调 LLM"
+            )
+            return _fallback_result(
+                stock_code,
+                "分析预算不足(数据聚合耗时过长)",
+                error_code="ANALYZE_TIMEOUT",
+                degraded_reason="分析预算不足(数据聚合耗时过长)",
+            )
         response_text = _call_llm(
             messages,
             temperature=0.5 if mode == "deep" else 0.3,
             task_tier="deep" if mode == "deep" else "standard",
+            total_timeout=llm_budget,
         )
         result = _parse_analysis_response(response_text, stock_code)
         result = _attach_data_quality(result, stock_data)

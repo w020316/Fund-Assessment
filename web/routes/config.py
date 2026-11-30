@@ -81,6 +81,11 @@ _CONFIG_DIR = Path(__file__).resolve().parent.parent.parent / "config"
 
 class SettingsResponse(BaseModel):
     settings: dict[str, Any]
+    # P1(2026-11-30)：只读的"实际生效 AI 路由"快照。
+    # settings.yaml 里的 ai.provider/model/base_url 只是模板默认值，真正调用由
+    # llm_router 的 Provider 链 + 难度分层决定；不带上这个字段，配置页会持续
+    # 显示 openai/gpt-4o 而线上实际跑的是 agnes/zhipu_glm。
+    ai_runtime: dict[str, Any] | None = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -179,10 +184,52 @@ async def get_settings():
     """
     try:
         data = _load_yaml("settings.yaml")
-        return SettingsResponse(settings=_mask_sensitive(data))
+        return SettingsResponse(settings=_mask_sensitive(data), ai_runtime=_ai_runtime_snapshot())
     except Exception as e:
         logger.warning(f"get_settings failed: {e}")
-        return SettingsResponse(settings={})
+        return SettingsResponse(settings={}, ai_runtime=_ai_runtime_snapshot())
+
+
+def _ai_runtime_snapshot() -> dict[str, Any] | None:
+    """实际生效的 AI 路由快照（只读，绝不落盘、绝不含 api_key/base_url）。
+
+    数据来源：``get_llm_router().health_check()`` + ``router.routing_health()``。
+    这里**逐字段白名单**拷贝，而不是把 health_check 的整块 dict 直接透出——
+    health_check 带 ``base_url``（含 query 时可能含 key），透出即泄露。
+    PUT /settings 不会写回本字段，因此 settings.yaml 不会被污染。
+    """
+    try:
+        from src.core.llm_router import get_llm_router
+        router = get_llm_router()
+        providers = router.health_check()
+        routing = router.routing_health()
+    except Exception as e:  # noqa: BLE001 — 配置页不能因路由器异常整页失败
+        logger.warning(f"ai_runtime snapshot failed: {e}")
+        return None
+
+    provider_items: list[dict[str, Any]] = []
+    for name, info in providers.items():
+        provider_items.append({
+            "name": name,
+            "model": info.get("model"),
+            "priority": info.get("priority"),
+            "available": bool(info.get("available")),
+            "protocol": info.get("protocol"),
+            "rpm": info.get("rpm"),
+        })
+    return {
+        "source": "llm_router",
+        "note": (
+            "settings.yaml 的 ai.provider/model/base_url 是模板默认值，"
+            "实际调用由 llm_router 的 Provider 链与难度分层决定"
+        ),
+        "available_providers": [
+            name for name, info in providers.items() if info.get("available")
+        ],
+        "providers": provider_items,
+        "tiers": routing.get("tiers") or {},
+        "budgets_seconds": routing.get("budgets_seconds") or {},
+    }
 
 
 @router.put("/settings", response_model=SettingsResponse, dependencies=[Depends(require_admin)])

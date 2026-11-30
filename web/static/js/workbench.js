@@ -105,10 +105,10 @@
      state.loading 在 finally 里永不复位 → 刷新按钮永久置灰、60s 定时器每次静默 return
      (用户看到的"工作台假死")。这里给每个请求一个 deadline,超时主动 abort,
      让调用方按"该面板失败"独立降级,而不是整页互锁。
-     预算分级:复盘 /api/review/board 服务端要跑全市场聚合,给 30s;
-     其余行情类面板 15s 足够(正常 <2s)。 */
+     预算分级:复盘 /api/review/board 服务端有 20s 聚合 deadline + 2s 兜底,
+     前端给 40s(冷启动要并行拉 5 个涨停/炸板/跌停池);其余行情类面板 15s 足够(正常 <2s)。 */
   var FETCH_TIMEOUT_MS = 15000;
-  var FETCH_TIMEOUT_BOARD_MS = 30000;
+  var FETCH_TIMEOUT_BOARD_MS = 40000;
 
   function timeoutFor(url) {
     var u = String(url || '');
@@ -292,15 +292,44 @@
   /* ================= 渲染：市场涨跌分布条 ================= */
   /* 单一横向条: 红(涨)/灰(平)/绿(跌) 占比 + 涨停/跌停家数。
      家数缺失(counts_available=false 或 null)时只给文字说明, 不画条 ——
-     把缺失画成"全绿/全红"会被读成真实盘面。 */
+     把缺失画成"全绿/全红"会被读成真实盘面。
+     2026-11-30: 后端 20s 聚合 deadline 会提前返回 partial=true, 未赶上的池在
+     `missing_sections` 里; 这类池必须显示"聚合中", 绝不显示 0(0 是"真的没有")。 */
+  var REVIEW_SECTION_LABELS = {
+    limit_up_pool: '涨停池',
+    broken_pool: '炸板池',
+    limit_down_pool: '跌停池',
+    yesterday_limit: '昨日涨停',
+    yesterday_broken: '昨日炸板',
+    market_context: '行情上下文'
+  };
+
+  function missingSections(board) {
+    return (board && Array.isArray(board.missing_sections)) ? board.missing_sections : [];
+  }
+
+  function sectionMissing(board, key) {
+    return missingSections(board).indexOf(key) >= 0;
+  }
+
   function renderBreadth(board) {
     var el = $id('wbBreadth');
     if (!el) return;
     var m = (board && board.market) || {};
     var lim = (board && board.limit) || {};
+    /* 缺失池 → "聚合中"; 有值 → 数字; 既没值也不在缺失列表 → "—" */
+    var limitUpText = sectionMissing(board, 'limit_up_pool') ? '聚合中' : (isNum(lim.limit_up_count) ? lim.limit_up_count : '—');
+    var limitDownText = sectionMissing(board, 'limit_down_pool') ? '聚合中' : (isNum(lim.limit_down_count) ? lim.limit_down_count : '—');
     var ok = m.counts_available !== false && isNum(m.rise_count) && isNum(m.fall_count);
     if (!ok) {
-      el.innerHTML = '<div class="wb-breadth-empty">涨跌家数未获取 · 不绘制红绿分布（缺失不按 0 画）</div>';
+      var why = m.sentiment_basis === 'index_proxy'
+        ? '情绪由指数涨跌幅代理（不是涨跌家数统计），不绘制红绿分布'
+        : '涨跌家数未获取 · 不绘制红绿分布（缺失不按 0 画）';
+      el.innerHTML = '<div class="wb-breadth-empty">' + why + '</div>'
+        + '<div class="wb-breadth-meta">'
+        + '<span class="is-up">涨停 <b>' + esc(String(limitUpText)) + '</b></span>'
+        + '<span class="is-down">跌停 <b>' + esc(String(limitDownText)) + '</b></span>'
+        + '</div>';
       return;
     }
     var up = Number(m.rise_count) || 0;
@@ -324,8 +353,8 @@
       + '<span class="is-down">跌 <b>' + down + '</b></span>'
       + '<span>上涨占比 <b>' + ratio + '%</b></span>'
       + '<span class="wb-breadth-spacer"></span>'
-      + '<span class="is-up">涨停 <b>' + (isNum(lim.limit_up_count) ? lim.limit_up_count : '—') + '</b></span>'
-      + '<span class="is-down">跌停 <b>' + (isNum(lim.limit_down_count) ? lim.limit_down_count : '—') + '</b></span>'
+      + '<span class="is-up">涨停 <b>' + esc(String(limitUpText)) + '</b></span>'
+      + '<span class="is-down">跌停 <b>' + esc(String(limitDownText)) + '</b></span>'
       + '</div>';
   }
 
@@ -343,6 +372,11 @@
     else {
       if (m.counts_available === false || !isNum(m.rise_count)) missing.push('涨跌家数');
       if (!isNum(lim.limit_up_count) || !isNum(lim.limit_down_count)) missing.push('涨跌停');
+      /* 2026-11-30: 池没赶上聚合 deadline 时 limit_*_count 是 0（不是缺失），
+         只看 isNum 会漏报，必须叠加 missing_sections 才能标出"聚合中"。 */
+      if (sectionMissing(board, 'limit_up_pool') || sectionMissing(board, 'limit_down_pool')) {
+        missing.push('涨跌停(聚合中)');
+      }
     }
     if (!Array.isArray(sectors) || !sectors.length) missing.push('板块');
     if (!thermo || thermo.score_available === false) missing.push('大盘温度');
@@ -389,7 +423,8 @@
       },
       {
         k: '涨停 / 跌停',
-        v: (isNum(lim.limit_up_count) ? lim.limit_up_count : '—') + ' / ' + (isNum(lim.limit_down_count) ? lim.limit_down_count : '—'),
+        v: (sectionMissing(board, 'limit_up_pool') ? '聚合中' : (isNum(lim.limit_up_count) ? lim.limit_up_count : '—'))
+          + ' / ' + (sectionMissing(board, 'limit_down_pool') ? '聚合中' : (isNum(lim.limit_down_count) ? lim.limit_down_count : '—')),
         s: '封板率 ' + (isNum(sealRate) ? num(sealRate, 1) + '%' : '—') + ' · 炸板 ' + (isNum(lim.broken_count) ? lim.broken_count : '—'),
         cls: 'is-up'
       },
@@ -756,6 +791,18 @@
       return;
     }
     var lim = board.limit;
+    /* 2026-11-30: 涨停池没赶上后端 20s 聚合 deadline 时, 梯队是"还没算出来"而不是
+       "今天没有涨停" —— 必须显示聚合中, 不能把缺失渲染成 0 家。 */
+    if (sectionMissing(board, 'limit_up_pool')) {
+      var metaPending = $id('wbLadderMeta');
+      if (metaPending) metaPending.textContent = '聚合中 · 后台仍在抓取涨停池，稍后自动刷新';
+      /* 文案必须与真实刷新节奏一致：工作台只有 REFRESH_MS(60s) 定时刷新，
+         没有 10s 重试。写死"10 秒后自动重试"会让用户盯着一个不会发生的重试 ——
+         这里按常量拼，改预算时文案自动跟随。 */
+      el.innerHTML = '<div class="wb-empty"><b>涨停池聚合中</b><br>数据仍在后台加载，约 '
+        + Math.round(REFRESH_MS / 1000) + ' 秒后的自动刷新会更新。</div>';
+      return;
+    }
     var ladder = lim.ladder || {};
     var keys = Object.keys(ladder);
     var meta = $id('wbLadderMeta');

@@ -1690,6 +1690,13 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
           </div>
         </div>
 
+        <!-- P0(2026-11-30): 后端 20s 聚合 deadline 提前返回时, 这里提示"仍在聚合"。
+             自动重试有次数上限(_PARTIAL_RETRY_MAX = 3, 见 ReviewDesk._renderPartialHint),
+             额度用尽后改为提示手动刷新, 避免 partial 持续时循环打上游。 -->
+        <div id="reviewPartialHint" role="status" aria-live="polite"
+             style="display:none;margin-bottom:12px;padding:8px 12px;border-radius:8px;
+                    background:rgba(245,158,11,0.12);color:var(--color-warning);font-size:12px;line-height:1.6;"></div>
+
         <div class="qf-kpi-grid mb-16">
           <div class="qf-kpi">
             <div class="qf-kpi-label">情绪温度</div>
@@ -3556,8 +3563,12 @@ const ALERT_ICON_MAP = {
 const API_TIMEOUT_MS = (url) => {
   // 阶段二 R-09:与后端 LLM_TOTAL_TIMEOUT=25s 对齐, 不再让用户空等 90s
   if (url.includes('/fund_analyze')) return 40000; // 7 角色多智能体: 数据聚合 + 25s LLM 预算
-  if (url.startsWith('/api/agent/')) return 30000; // 单次分析: 后端总预算 25s + 网络余量
-  if (url.startsWith('/api/review/')) return 30000; // 复盘需并行拉取涨停/炸板/跌停池,冷启动较慢
+  // 阶段二 R-09 + P0(2026-11-30):后端硬 deadline 25s + 2s 兜底,前端给 40s;
+  // 此前给 30s 而后端 deep 档预算 60s(实测 31.5s),用户约一半概率被 abort。
+  if (url.startsWith('/api/agent/')) return 40000;
+  // P0(2026-11-30):复盘后端 20s 聚合 deadline + 2s 兜底,前端给 40s;
+  // 此前 30s 让冷启动首屏必然 "网络错误"(后端其实还在跑,第二轮缓存才好)。
+  if (url.startsWith('/api/review/')) return 40000;
   if (url.startsWith('/api/news/search')) return 30000; // 智能检索 30s
   if (url.startsWith('/api/market/outlook') || url.startsWith('/api/scripts/ai-generate')) return 30000;
   if (url.startsWith('/api/holdings/upload')) return 60000; // 图片OCR识别需调用AI视觉模型,后端30s超时,前端给60s余量
@@ -4101,6 +4112,9 @@ const ReviewDesk = {
     const resp = await api('/api/review/board' + (force ? '?refresh=1' : ''));
     const d = resp && resp.data;
     if (!d) {
+      // 请求失败/503:清掉上一轮的"聚合中"提示,避免残留误导
+      const hintEl = document.getElementById('reviewPartialHint');
+      if (hintEl) { hintEl.style.display = 'none'; hintEl.textContent = ''; }
       ['reviewTempBars', 'reviewCompare', 'reviewLadder', 'reviewTonight', 'reviewAfter'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '<div style="color:var(--text-muted);font-size:13px;padding:8px 0;">复盘数据暂不可用,请稍后刷新</div>';
@@ -4110,8 +4124,28 @@ const ReviewDesk = {
     window._lastReviewBoard = d;
     this.loadNote(d.date);
     loadReviewDiscipline();
+    // 重试额度归零的两种情形：
+    //   1) 拿到**完整**板(partial !== true) —— 目标达成，下次 partial 应重新有 3 次额度；
+    //   2) 用户手动刷新(force=true) —— 主动行为，理应重新获得一份额度，且要顺手
+    //      取消"刷新前就排好"的那次自动重试，否则手动刷新完 10s 内又会打一次全量聚合。
+    if (force) {
+      this._partialRetryCount = 0;
+      if (this._partialRetryTimer) {
+        clearTimeout(this._partialRetryTimer);
+        this._partialRetryTimer = null;
+        this._partialRetryScheduled = false;
+      }
+    } else if (d.partial !== true) {
+      this._partialRetryCount = 0;
+    }
+    this._renderPartialHint(d);
     const limit = d.limit || {};
     const market = d.market || {};
+    // P0(2026-11-30):后端 20s 聚合 deadline 提前返回时,未赶上的池在 missing_sections 里,
+    // 但它们的计数仍是 0 —— 直接渲染会被读成"今天真的 0 家涨停"。这类池必须显示 "—"。
+    const missingSections = Array.isArray(d.missing_sections) ? d.missing_sections : [];
+    const isMissing = (key) => missingSections.indexOf(key) >= 0;
+    const poolCount = (key, v) => isMissing(key) ? '—' : (v === null || v === undefined ? 0 : v);
     const temp = d.temperature || {};
     const level = temp.level || '未知';
     const score = Number(temp.score || 0);
@@ -4141,19 +4175,24 @@ const ReviewDesk = {
 
     const limitCountEl = document.getElementById('reviewLimitCount');
     if (limitCountEl) {
-      limitCountEl.textContent = `${limit.limit_up_count ?? 0} / ${limit.limit_down_count ?? 0}`;
+      limitCountEl.textContent = `${poolCount('limit_up_pool', limit.limit_up_count)} / ${poolCount('limit_down_pool', limit.limit_down_count)}`;
       limitCountEl.style.color = 'var(--color-up)';
     }
     const limitSub = document.getElementById('reviewLimitSub');
-    if (limitSub) limitSub.textContent = `涨停 ${limit.limit_up_count ?? 0} 家,跌停 ${limit.limit_down_count ?? 0} 家`;
+    if (limitSub) {
+      const pendingPool = isMissing('limit_up_pool') || isMissing('limit_down_pool');
+      limitSub.textContent = `涨停 ${poolCount('limit_up_pool', limit.limit_up_count)} 家,跌停 ${poolCount('limit_down_pool', limit.limit_down_count)} 家${pendingPool ? '(聚合中)' : ''}`;
+    }
 
     const brokenEl = document.getElementById('reviewBrokenRate');
     if (brokenEl) {
-      brokenEl.textContent = `${(limit.broken_rate_pct ?? 0).toFixed(1)}%`;
-      brokenEl.style.color = (limit.broken_rate_pct || 0) >= 30 ? 'var(--color-down)' : 'var(--color-warning)';
+      // 封板率 = 炸板 /(涨停 + 炸板)，两个池任一缺失都算不出来 → 显示 "—"
+      const rate = (isMissing('broken_pool') || isMissing('limit_up_pool')) ? null : limit.broken_rate_pct;
+      brokenEl.textContent = (rate === null || rate === undefined) ? '—' : `${Number(rate).toFixed(1)}%`;
+      brokenEl.style.color = (rate || 0) >= 30 ? 'var(--color-down)' : 'var(--color-warning)';
     }
     const brokenSub = document.getElementById('reviewBrokenSub');
-    if (brokenSub) brokenSub.textContent = `炸板 ${limit.broken_count ?? 0} 家,最高 ${limit.max_streak ?? 0} 板`;
+    if (brokenSub) brokenSub.textContent = `炸板 ${poolCount('broken_pool', limit.broken_count)} 家,最高 ${poolCount('limit_up_pool', limit.max_streak)} 板`;
 
     const breadthEl = document.getElementById('reviewBreadth');
     if (breadthEl) {
@@ -4174,25 +4213,38 @@ const ReviewDesk = {
       const y = d.yesterday || {};
       const delta = Number(y.limit_up_delta || 0);
       const deltaColor = delta > 0 ? 'var(--color-up)' : delta < 0 ? 'var(--color-down)' : 'var(--color-flat)';
+      // 池缺失时一律 "—"（0 会被读成真实家数）；昨日两池同理
+      const yCount = (key, v) => isMissing(key) ? '—' : (v === null || v === undefined ? 0 : v);
+      const todayRate = (isMissing('broken_pool') || isMissing('limit_up_pool')) ? '—' : `${(limit.broken_rate_pct ?? 0).toFixed(1)}%`;
+      const yRate = isMissing('yesterday_broken') ? '—' : `${(y.broken_rate_pct ?? 0).toFixed(1)}%`;
+      // 昨日池缺失时 delta 没有意义，不能拿 0 当基准算出 "+今日家数"
+      const deltaText = (isMissing('limit_up_pool') || isMissing('yesterday_limit'))
+        ? '—'
+        : `${delta > 0 ? '+' : ''}${delta}`;
       compare.innerHTML = `
-        <div class="signal-row"><span class="signal-label">涨停家数</span><span style="flex:1;font-size:12px;">今日 ${limit.limit_up_count ?? 0} · 昨日 ${y.limit_up_count ?? 0}</span><span class="signal-score" style="color:${deltaColor};">${delta > 0 ? '+' : ''}${delta}</span></div>
-        <div class="signal-row"><span class="signal-label">炸板率</span><span style="flex:1;font-size:12px;">今日 ${(limit.broken_rate_pct ?? 0).toFixed(1)}% · 昨日 ${(y.broken_rate_pct ?? 0).toFixed(1)}%</span><span class="signal-score">—</span></div>
-        <div class="signal-row"><span class="signal-label">最高连板</span><span style="flex:1;font-size:12px;">今日 ${limit.max_streak ?? 0} 板 · 昨日 ${y.max_streak ?? 0} 板</span><span class="signal-score">—</span></div>
+        <div class="signal-row"><span class="signal-label">涨停家数</span><span style="flex:1;font-size:12px;">今日 ${poolCount('limit_up_pool', limit.limit_up_count)} · 昨日 ${yCount('yesterday_limit', y.limit_up_count)}</span><span class="signal-score" style="color:${deltaColor};">${deltaText}</span></div>
+        <div class="signal-row"><span class="signal-label">炸板率</span><span style="flex:1;font-size:12px;">今日 ${todayRate} · 昨日 ${yRate}</span><span class="signal-score">—</span></div>
+        <div class="signal-row"><span class="signal-label">最高连板</span><span style="flex:1;font-size:12px;">今日 ${poolCount('limit_up_pool', limit.max_streak)} 板 · 昨日 ${yCount('yesterday_limit', y.max_streak)} 板</span><span class="signal-score">—</span></div>
         <div class="signal-row"><span class="signal-label">情绪温度</span><span style="flex:1;font-size:12px;">今日 ${score.toFixed(1)} · 昨日 ${y.temperature == null ? '—' : Number(y.temperature).toFixed(1)}</span><span class="signal-score">—</span></div>
         <div style="font-size:11px;color:var(--text-muted);margin-top:6px;">数据质量:${escapeHtml(d.data_quality || '')} · 更新于 ${escapeHtml(d.updated_at || '')}</div>`;
     }
 
     const ladder = document.getElementById('reviewLadder');
     if (ladder) {
-      const items = limit.ladder || {};
-      const keys = ['首板', '2板', '3板', '4板+'];
-      const max = Math.max(1, ...keys.map(k => Number(items[k] || 0)));
-      ladder.innerHTML = keys.map(k => {
-        const v = Number(items[k] || 0);
-        return `<div class="signal-row"><span class="signal-label">${k}</span>
+      if (isMissing('limit_up_pool')) {
+        // 涨停池没赶上聚合 deadline：梯队是"还没算出来"，不是"今天没有涨停"
+        ladder.innerHTML = '<div style="color:var(--text-muted);font-size:13px;padding:8px 0;">涨停池聚合中,已展示其余就绪部分</div>';
+      } else {
+        const items = limit.ladder || {};
+        const keys = ['首板', '2板', '3板', '4板+'];
+        const max = Math.max(1, ...keys.map(k => Number(items[k] || 0)));
+        ladder.innerHTML = keys.map(k => {
+          const v = Number(items[k] || 0);
+          return `<div class="signal-row"><span class="signal-label">${k}</span>
           <span class="signal-bar"><span class="signal-bar-fill" style="width:${(v / max) * 100}%;background:var(--color-up);opacity:0.7;"></span></span>
           <span class="signal-score">${v}</span></div>`;
-      }).join('');
+        }).join('');
+      }
     }
 
     const tonight = document.getElementById('reviewTonight');
@@ -4220,6 +4272,59 @@ const ReviewDesk = {
         <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">次日验证点</div>
         <ul style="margin:0;padding-left:18px;font-size:12px;color:var(--text-secondary);line-height:1.8;">${(r.verify || []).map(x => `<li>${escapeHtml(x)}</li>`).join('')}</ul>`;
     }
+  },
+
+  /* ===== P0(2026-11-30)：partial(聚合中) 提示 + 有限次自动重试 =====
+     后端 20s 聚合 deadline 保证首屏不超时，代价是可能只带回一部分池。
+     这里显示"缺了哪几块、已展示就绪部分、10 秒后自动刷新"，并限制自动重试次数。
+
+     为什么是"计数"而不是布尔 flag（2026-11-30 收口）：原实现只在"本函数已排过
+     定时器"时短路，而定时器一触发就把 flag 复位并重新 loadBoard —— 若新响应仍是
+     partial，本函数会再排一个 10s 定时器，如此往复。用户停在复盘页时等于**每 10s
+     打一次全量聚合**（后端 partial 结果只缓存 10s，几乎每轮都真跑 5 个 akshare 池）。
+
+     上限取 3 次：后端聚合 deadline 20s、单池抓取预算约 4s，冷启动通常 2~3 轮
+     就绪；3 次 ×10s = 30s 足够覆盖这条正常路径，再多只是在打上游、收益为零。
+     额度用尽后文案改为"请手动刷新"，不再自动排定时器。 */
+  _partialRetryScheduled: false,
+  _partialRetryTimer: null,
+  /* 已消耗的自动重试次数。完整板 / 用户手动刷新时由 loadBoard 归零（重新获得额度）。 */
+  _partialRetryCount: 0,
+  /* 自动重试次数上限：3 次 ≈ 30s，够冷启动 2~3 轮就绪，且封住无限重排。 */
+  _PARTIAL_RETRY_MAX: 3,
+
+  _renderPartialHint(d) {
+    const el = document.getElementById('reviewPartialHint');
+    if (!el) return;
+    const missing = (d && Array.isArray(d.missing_sections)) ? d.missing_sections : [];
+    if (!d || d.partial !== true) {
+      el.style.display = 'none';
+      el.textContent = '';
+      return;
+    }
+    const labels = {
+      limit_up_pool: '涨停池', broken_pool: '炸板池', limit_down_pool: '跌停池',
+      yesterday_limit: '昨日涨停', yesterday_broken: '昨日炸板', market_context: '行情上下文'
+    };
+    const names = missing.map(k => labels[k] || k).join('、') || '部分分项';
+    // 额度用尽 → 不再承诺自动刷新，交给用户手动刷新（_partialRetryCount 只有
+    // 完整板或 force 刷新才会归零）
+    const exhausted = !(this._partialRetryCount < this._PARTIAL_RETRY_MAX);
+    el.style.display = 'block';
+    el.textContent = exhausted
+      ? `部分数据仍未就绪（缺：${names}），已展示就绪部分，请手动刷新`
+      : `部分数据仍在聚合（缺：${names}），已展示就绪部分，10 秒后自动刷新`;
+    // 已排过定时器（避免同一轮重复排）或额度用尽 → 直接返回
+    if (exhausted || this._partialRetryScheduled) return;
+    this._partialRetryScheduled = true;
+    this._partialRetryCount += 1;
+    this._partialRetryTimer = setTimeout(() => {
+      this._partialRetryScheduled = false;
+      this._partialRetryTimer = null;
+      // 页面不可见时不重试：用户没在看，白打上游；回前台由定时器/手动刷新接管
+      if (document.hidden) return;
+      this.loadBoard(false).catch(() => {});
+    }, 10000);
   },
 
   async loadCycle(force = false) {
@@ -9868,6 +9973,26 @@ async function loadSettings() {
 
   currentConfig = (data && data.settings) ? data.settings : (data && data.data) ? data.data : {};
 
+  // P1(2026-11-30):只读展示"实际生效的 AI 路由"。
+  // settings.yaml 的 ai.provider/model/base_url 只是模板默认值,真正调用由后端
+  // llm_router 的 Provider 链 + 难度分层决定。刻意不放进可编辑表单 ——
+  // 否则 PUT 回写会把这份运行时快照写进 settings.yaml。
+  const aiRuntime = data.ai_runtime;
+  let aiRuntimeHtml = '';
+  if (aiRuntime && aiRuntime.tiers) {
+    const tierText = ['deep', 'standard', 'light'].map(function (k) {
+      const chain = Array.isArray(aiRuntime.tiers[k]) ? aiRuntime.tiers[k] : [];
+      return k + '=' + (chain.length ? chain.join('→') : '—');
+    }).join(' / ');
+    const availableText = Array.isArray(aiRuntime.available_providers) && aiRuntime.available_providers.length
+      ? aiRuntime.available_providers.join('、') : '无可用 Provider';
+    aiRuntimeHtml = '<div style="margin-bottom:12px;padding:8px 12px;border-radius:8px;background:rgba(6,182,212,0.10);font-size:12px;line-height:1.7;color:var(--text-secondary);">'
+      + '<b style="color:var(--accent-cyan);">实际生效 AI 路由</b>（只读）：' + escapeHtml(tierText)
+      + '<br>可用 Provider：' + escapeHtml(availableText)
+      + '<br><span style="color:var(--text-muted);">' + escapeHtml(aiRuntime.note || '') + '</span>'
+      + '</div>';
+  }
+
   // 配置表单(configForm 已在函数开头声明)
   configForm.innerHTML = `
     <div class="form-group">
@@ -9894,6 +10019,8 @@ async function loadSettings() {
       <input class="input" id="cfg-refresh" type="number" value="${escapeHtml(currentConfig.refresh_interval || 5)}" min="1" max="60">
     </div>
   `;
+  // 运行时路由快照插到表单最上方（只读，不参与 saveConfig 的 payload）
+  if (aiRuntimeHtml && configForm) configForm.insertAdjacentHTML('afterbegin', aiRuntimeHtml);
 
   // 风控参数(riskParams 已在函数开头声明)
   riskParams.innerHTML = `
@@ -9981,6 +10108,26 @@ function loadHealthStatus() {
     checks.push({name:'API服务', status: degraded ? 'warn' : 'ok',
                  detail: degraded ? '降级运行(部分能力不可用)' : '运行正常'});
     checks.push({name:'AkShare', status: data.akshare ? 'ok' : 'warn', detail: data.akshare ? '已安装' : '未安装'});
+    // P1(2026-11-30)：东财/腾讯真实探针 + 运行期断源。
+    // "akshare 已安装"只说明 import 成功，扫描端点 503 时它照样是绿的 ——
+    // 这里补上两个核心上游的真实可用性与延迟，并列出本进程里已断掉的数据源。
+    const dsInfo = data.data_sources || {};
+    const dsSources = dsInfo.sources || {};
+    const dsLabel = { eastmoney: '东财行情', tencent: '腾讯行情' };
+    ['eastmoney', 'tencent'].forEach(function (key) {
+      const info = dsSources[key];
+      if (!info) return;
+      if (info.ok) {
+        checks.push({ name: dsLabel[key], status: 'ok', detail: '正常 · ' + (info.latency_ms || 0) + 'ms' });
+      } else {
+        checks.push({ name: dsLabel[key], status: 'warn', detail: '不可用' + (info.error ? ' · ' + info.error : '') });
+      }
+    });
+    const runtime = data.runtime_sources || {};
+    const downSources = Array.isArray(runtime.down) ? runtime.down : [];
+    if (downSources.length) {
+      checks.push({ name: '运行期断源', status: 'err', detail: downSources.join('、') });
+    }
     checks.push({name:'核心模块', status: data.core_modules ? 'ok' : 'warn', detail: data.core_modules ? '已加载' : '未加载'});
     if (data.version) {
       checks.push({name:'部署版本', status: data.version === 'unknown' ? 'warn' : 'ok', detail: String(data.version)});

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -112,6 +114,52 @@ class _AIResponseCache:
 _ai_cache = _AIResponseCache(maxsize=50)
 
 
+# ===== P0(2026-11-30)：AI 端点硬 deadline =====
+# 根因：deep 档 LLM 预算 60s，前端 /api/agent/* 只有 30s，线上实测 31.5s →
+# 用户约一半概率被前端 abort，而后端继续跑并烧掉免费额度。
+# 25s 的取值依据：前端 40s 预算 − 2s 兜底 − 网络/渲染余量 ≈ 25s，且覆盖线上实测
+# 17~24s 的正常路径（连 17.2s 的 /market_outlook 也能装下）。
+_AI_DEADLINE_S = 25.0
+# 外层 wait_for 的兜底余量（秒）。独立成常量是为了可测：单测把它压小后
+# 不必真等 2s 就能验证 504 分支。默认 2s = 给线程退出/序列化留的余量。
+_AI_WAIT_PADDING_S = 2.0
+# 有界专用池：绝不用默认 executor —— 默认池被挂起任务占满会把全站拖慢（本项目踩过）。
+_AI_POOL_SIZE = 2
+_ai_pool = ThreadPoolExecutor(max_workers=_AI_POOL_SIZE, thread_name_prefix="agent")
+
+# /market_outlook 的独立 deadline（秒）。它走的是 `get_market_outlook()` 老实现，
+# 不接 `deadline` 参数，所以只有外层 wait_for 一道兜底，且需要比 25s 更宽：
+# 实测 17.2s（deep 前置取数 + standard 档 LLM），standard 档预算 25s，再留 3s
+# 给序列化/线程退出 —— 25 + 3 = 28s。抽常量是为了超时日志、错误文案与 504 的
+# `deadline_s` 三者永远同源，不会出现"文案说 28s、实际给 25s"这种漂移。
+_OUTLOOK_DEADLINE_S = 28.0
+
+
+async def _run_ai(fn, *args, op: str, **kwargs) -> Any:
+    """在专用池里跑同步 AI 函数，并把绝对 deadline 传进去。
+
+    ``asyncio.wait_for`` 是最后一道兜底（函数内部已按 deadline 提前收口）：
+    LLM 的 socket 读可能超时不准，外层必须能强制脱离等待并返回 504。
+    """
+    loop = asyncio.get_running_loop()
+    call = functools.partial(fn, *args, deadline=time.monotonic() + _AI_DEADLINE_S, **kwargs)
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(_ai_pool, call), timeout=_AI_DEADLINE_S + _AI_WAIT_PADDING_S
+        )
+    except asyncio.TimeoutError:
+        logger.error(f"ai.{op}.timeout budget={_AI_DEADLINE_S}s")
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "code": "ANALYZE_TIMEOUT",
+                "message": f"AI 分析超过 {int(_AI_DEADLINE_S)}s 预算已中止,请重试",
+                "retryable": True,
+                "deadline_s": _AI_DEADLINE_S,
+            },
+        ) from None
+
+
 def _raise_if_degraded(result: Any, op: str) -> None:
     """阶段四:LLM 全量失败时返回 503,不再 200 + 置信度 0%。
 
@@ -132,6 +180,10 @@ def _raise_if_degraded(result: Any, op: str) -> None:
             f"核心数据不足,未生成分析结论(完整性 {result.get('data_completeness')}/100)。"
             "请稍后重试或更换标的。"
         )
+    elif code == "ANALYZE_TIMEOUT":
+        # P0(2026-11-30)：数据聚合吃掉了预算，来不及调 LLM。
+        # 必须 503 + 明确原因，而不是 200 + 置信度 0%（后者会被读成"看空"）。
+        message = "数据聚合耗时过长，本次未能在预算内完成分析，请重试。"
     else:
         message = "AI 模型服务暂时不可用(所有 Provider 调用失败),请稍后重试。"
     raise HTTPException(
@@ -175,7 +227,7 @@ async def analyze(request: Request, req: AnalyzeRequest) -> dict[str, Any]:
         logger.info(f"ai.analyze.cache_hit code={req.stock_code}")
         return cached
     with _ai_operation("analyze", code=req.stock_code):
-        result = await asyncio.to_thread(analyze_stock, req.stock_code, "deep")
+        result = await _run_ai(analyze_stock, req.stock_code, "deep", op="analyze")
     _raise_if_degraded(result, "analyze")
     _decision_history.append(result)
     _ai_cache.set(cache_key, result)
@@ -191,7 +243,7 @@ async def get_opinions(request: Request, code: str = Query(..., description="股
         logger.info(f"ai.opinions.cache_hit code={code}")
         return cached
     with _ai_operation("opinions", code=code):
-        result = await asyncio.to_thread(ai_quick_analysis, code)
+        result = await _run_ai(ai_quick_analysis, code, op="opinions")
     _raise_if_degraded(result, "opinions")
     payload = {"stock_code": code, "opinions": result.get("agent_opinions", [])}
     _ai_cache.set(cache_key, payload)
@@ -207,7 +259,7 @@ async def get_debate(request: Request, code: str = Query(..., description="股�
         logger.info(f"ai.debate.cache_hit code={code}")
         return cached
     with _ai_operation("debate", code=code):
-        result = await asyncio.to_thread(analyze_stock, code, "quick")
+        result = await _run_ai(analyze_stock, code, "quick", op="debate")
     _raise_if_degraded(result, "debate")
     payload = result.get("debate_result", {
         "topic": f"{code}多空辩论",
@@ -239,7 +291,7 @@ async def quick_analysis(request: Request, req: QuickAnalysisRequest) -> dict[st
         logger.info(f"ai.quick.cache_hit code={req.stock_code}")
         return cached
     with _ai_operation("quick", code=req.stock_code):
-        result = await asyncio.to_thread(ai_quick_analysis, req.stock_code)
+        result = await _run_ai(ai_quick_analysis, req.stock_code, op="quick_analysis")
     _raise_if_degraded(result, "quick_analysis")
     _ai_cache.set(cache_key, result)
     return result
@@ -254,7 +306,7 @@ async def multi_analyze(request: Request, req: MultiAnalyzeRequest) -> dict[str,
         logger.info(f"ai.multi.cache_hit code={req.stock_code} mode={req.mode}")
         return cached
     with _ai_operation("multi", code=req.stock_code, mode=req.mode):
-        result = await asyncio.to_thread(ai_multi_analyze, req.stock_code, req.mode)
+        result = await _run_ai(ai_multi_analyze, req.stock_code, req.mode, op="multi_analyze")
     _raise_if_degraded(result, "multi_analyze")
     _decision_history.append(result)
     result["selected_agents"] = req.agents
@@ -286,7 +338,26 @@ async def market_outlook(request: Request) -> dict[str, Any]:
         logger.info("ai.outlook.cache_hit")
         return cached
     with _ai_operation("outlook"):
-        result = await asyncio.to_thread(ai_get_market_outlook)
+        # 实测 17.2s：走同一有界池，仅用 wait_for 兜底（不改其内部实现）
+        loop = asyncio.get_running_loop()
+        try:
+            result = await asyncio.wait_for(
+                loop.run_in_executor(_ai_pool, ai_get_market_outlook),
+                timeout=_OUTLOOK_DEADLINE_S,
+            )
+        except asyncio.TimeoutError:
+            logger.error(f"ai.market_outlook.timeout budget={_OUTLOOK_DEADLINE_S:g}s")
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "code": "ANALYZE_TIMEOUT",
+                    "message": (
+                        f"大盘研判超过 {int(_OUTLOOK_DEADLINE_S)}s 预算已中止,请重试"
+                    ),
+                    "retryable": True,
+                    "deadline_s": _OUTLOOK_DEADLINE_S,
+                },
+            ) from None
     _raise_if_degraded(result, "market_outlook")
     _ai_cache.set(cache_key, result)
     return result

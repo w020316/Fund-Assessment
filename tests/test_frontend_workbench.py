@@ -283,10 +283,10 @@ def test_fetch_json_has_abort_and_timeout():
 
 
 def test_fetch_json_timeout_budgets_are_graded():
-    """超时预算分级:复盘面板 30s,其余 15s;两档都必须在 URL 分发函数里。"""
+    """超时预算分级:复盘面板 40s(后端 20s 聚合 deadline + 2s 兜底),其余 15s。"""
     js = _js()
     assert "var FETCH_TIMEOUT_MS = 15000;" in js
-    assert "var FETCH_TIMEOUT_BOARD_MS = 30000;" in js
+    assert "var FETCH_TIMEOUT_BOARD_MS = 40000;" in js
     body = _function_body(js, "function timeoutFor(url) {")
     assert "/api/review/board" in body
     assert "FETCH_TIMEOUT_BOARD_MS" in body

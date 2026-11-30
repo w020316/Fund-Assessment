@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
@@ -29,6 +29,31 @@ except ImportError:  # pragma: no cover - 依赖缺失时走降级路径
     _HAS_AKSHARE = False
 
 from src.core import data_source_v2 as ds2
+
+
+# ──────────────────────────────────────────────
+# 模块级有界线程池
+# ──────────────────────────────────────────────
+# 为什么不用 `with ThreadPoolExecutor(...)`（每请求新建）：
+#   ① 冷启动时 5 个 akshare 池抓取单次可达数十秒，每个请求都新建池 → 线程数随并发
+#      请求线性膨胀，Render 512MB 小实例会被打爆（本项目已踩过默认 executor 被
+#      挂起任务占满、拖慢全站的坑）。
+#   ② 池抓取占满后仍要能拉行情上下文，故两个池分开，避免上下文饿死。
+# 注意：这里**绝不 cancel/杀线程**——Python 线程杀不掉；被放弃的 future 让它在后台
+# 跑完，`_fetch_pool` 抓到数据后会自己写模块缓存，下一次请求即可命中（"缓存焐热"）。
+_BOARD_POOL = ThreadPoolExecutor(max_workers=5, thread_name_prefix="review")
+_CONTEXT_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="review-ctx")
+# 行情上下文子预算上限：上下文缺失只会让家数/指数降级，不值得吃掉整个 deadline
+_CONTEXT_BUDGET_CAP_S = 6.0
+
+# 池任务名 → 对外的稳定 section key（前端按它决定是否显示 "—" 而不是 0）
+_SECTION_KEYS: dict[str, str] = {
+    "limit_pool": "limit_up_pool",
+    "broken_pool": "broken_pool",
+    "limit_down_pool": "limit_down_pool",
+    "yesterday_limit": "yesterday_limit",
+    "yesterday_broken": "yesterday_broken",
+}
 
 
 # ──────────────────────────────────────────────
@@ -205,8 +230,17 @@ def fetch_limit_down_pool(date_str: str) -> list[dict]:
     return _fetch_pool("limit_down", date_str)
 
 
-def _fetch_market_context() -> dict:
-    """行情上下文:涨跌家数 / 指数 / 板块排名,任一失败都不影响其他字段"""
+def _fetch_market_context(deadline_s: float | None = None) -> tuple[dict, bool]:
+    """行情上下文:涨跌家数 / 指数 / 板块排名,任一失败都不影响其他字段。
+
+    Args:
+        deadline_s: 剩余秒数。None 表示等全部完成（兼容既有调用方/单测）。
+            给出时用 ``wait(timeout=...)`` 收口：**未完成的 future 不调 result、
+            也不取消**（线程杀不掉），只把已完成的字段带回去，标记为"不完整"。
+
+    Returns:
+        ``(context, complete)``；``complete=False`` 表示有子任务没赶上子预算。
+    """
     def _sentiment() -> dict:
         try:
             return ds2.get_market_sentiment() or {}
@@ -228,15 +262,30 @@ def _fetch_market_context() -> dict:
             logger.warning(f"review get_sector_ranking failed: {e}")
             return []
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        sentiment_future = executor.submit(_sentiment)
-        indices_future = executor.submit(_indices)
-        sectors_future = executor.submit(_sectors)
-        return {
-            "sentiment": sentiment_future.result(),
-            "indices": indices_future.result(),
-            "sectors": sectors_future.result(),
-        }
+    funcs: list[tuple[str, Callable[[], Any]]] = [
+        ("sentiment", _sentiment),
+        ("indices", _indices),
+        ("sectors", _sectors),
+    ]
+    futures = {name: _CONTEXT_POOL.submit(fn) for name, fn in funcs}
+    if deadline_s is None:
+        done, pending = wait(set(futures.values()))
+    else:
+        done, pending = wait(set(futures.values()), timeout=max(0.0, deadline_s))
+    name_by_future = {future: name for name, future in futures.items()}
+
+    context: dict[str, Any] = {}
+    for future in done:
+        name = name_by_future[future]
+        try:
+            context[name] = future.result(timeout=0)
+        except Exception as e:  # pragma: no cover - 单维度失败不影响其他维度
+            logger.warning(f"review context {name} failed: {e}")
+            context[name] = {} if name == "sentiment" else []
+    for future in pending:
+        # 刻意不 result()/cancel()：会阻塞或无效（线程不可杀），让它后台跑完写缓存
+        logger.warning(f"review context {name_by_future[future]} 未在子预算 {deadline_s}s 内返回")
+    return context, not pending
 
 
 # ──────────────────────────────────────────────
@@ -458,6 +507,7 @@ def _seal_quality(seal_time: str, break_count: int, seal_amount: float) -> float
 def build_review_board(
     date_str: str | None = None,
     *,
+    deadline_s: float | None = None,
     limit_pool: list[dict] | None = None,
     broken_pool: list[dict] | None = None,
     limit_down_pool: list[dict] | None = None,
@@ -468,7 +518,16 @@ def build_review_board(
     """构建复盘看板
 
     除 date_str 外的参数用于测试注入;生产路径会自动取数。
+
+    Args:
+        date_str: YYYYMMDD，缺省为今天。
+        deadline_s: 总预算（秒）。None = 旧语义"等全部完成"（兼容既有单测）；
+            给出时到点即返回已就绪部分，未完成的池记为缺失（见 ``missing_sections``）。
+            **不取消任务**：`_fetch_pool` 抓到数据后会自己写模块缓存，被放弃的线程
+            跑完即把缓存焐热，下一次请求就命中——这是"冷启动首屏 20s 返回、第二次
+            1.2s"的实现基础。
     """
+    started_at = time.monotonic()
     target = date_str or date.today().strftime("%Y%m%d")
     today = _is_today(target)
     try:
@@ -493,10 +552,28 @@ def build_review_board(
         tasks.append(("yesterday_broken", lambda: fetch_broken_pool(prior)))
 
     fetched: dict[str, list[dict]] = {}
+    missing_sections: list[str] = []
     if tasks:
-        with ThreadPoolExecutor(max_workers=min(len(tasks), 5)) as executor:
-            futures = {name: executor.submit(fn) for name, fn in tasks}
-            fetched = {name: future.result() for name, future in futures.items()}
+        futures = {name: _BOARD_POOL.submit(fn) for name, fn in tasks}
+        if deadline_s is None:
+            done, pending = wait(set(futures.values()))
+        else:
+            remaining = max(0.0, deadline_s - (time.monotonic() - started_at))
+            done, pending = wait(set(futures.values()), timeout=remaining)
+        name_by_future = {future: name for name, future in futures.items()}
+        for future in done:
+            name = name_by_future[future]
+            try:
+                fetched[name] = future.result(timeout=0) or []
+            except Exception as e:  # pragma: no cover - _fetch_pool 内部已吞异常
+                logger.warning(f"review pool {name} failed: {e}")
+                fetched[name] = []
+        for future in pending:
+            name = name_by_future[future]
+            # 不调 result()（会再等一次）、不 cancel()（线程杀不掉）：记为缺失，
+            # 让后台线程跑完写缓存，下一次请求命中。
+            logger.warning(f"review pool {name} 未在预算 {deadline_s}s 内返回,本次记为缺失")
+            missing_sections.append(_SECTION_KEYS.get(name, name))
 
     limit_pool = fetched.get("limit_pool", limit_pool) or []
     broken_pool = fetched.get("broken_pool", broken_pool) or []
@@ -505,7 +582,16 @@ def build_review_board(
     yesterday_broken = fetched.get("yesterday_broken", yesterday_broken) or []
 
     if market is None and today:
-        market = _fetch_market_context()
+        # 行情上下文吃子预算（封顶 6s）：它只影响家数/指数，不该吃掉剩余全部预算
+        if deadline_s is None:
+            ctx_budget: float | None = None
+        else:
+            leftover = deadline_s - (time.monotonic() - started_at)
+            ctx_budget = max(0.0, min(_CONTEXT_BUDGET_CAP_S, leftover))
+        context, ctx_complete = _fetch_market_context(ctx_budget)
+        market = context
+        if not ctx_complete:
+            missing_sections.append("market_context")
     market = market or {}
 
     sentiment = market.get("sentiment") or {}
@@ -563,12 +649,27 @@ def build_review_board(
     #   ② **全市场下跌(rise_count == 0)是合法实况**, 却会被误判成 partial。
     # 改为看"家数是否真的取到了"(counts_available + 非 None)。
     counts_ok = (not counts_missing) and rise_count is not None
-    data_quality = "normal" if available and counts_ok else ("partial" if available else "empty")
+    # P0(2026-11-30)：deadline 提前返回时即便池里有数据也只是"部分就绪"，
+    # 不能报 normal —— 否则前端会以为这一屏是完整盘面。
+    partial = bool(missing_sections)
+    if available and counts_ok and not partial:
+        data_quality = "normal"
+    elif available:
+        data_quality = "partial"
+    else:
+        data_quality = "empty"
 
     return {
         "date": f"{target[:4]}-{target[4:6]}-{target[6:]}",
         "available": available,
         "data_quality": data_quality,
+        # P0(2026-11-30)：冷启动聚合超过 deadline 时前端要能区分"聚合中"与"真的没有"。
+        # partial == warming：后台线程仍在跑，10s 后重试大概率命中已焐热的缓存。
+        "partial": partial,
+        "warming": partial,
+        "missing_sections": missing_sections,
+        "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+        "deadline_s": deadline_s,
         "source": "akshare+tencent",
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "market": {
