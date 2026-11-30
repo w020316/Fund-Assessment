@@ -6,13 +6,21 @@
   —— 健康页与真实取数能力脱节。
 
 本增量：
-- `_probe_data_sources()` 并行探测东财（push2 ulist）与腾讯（qt.gtimg.cn），
+- `_probe_data_sources()` 并行探测东财（生产会话 push2 stock/get）与腾讯（qt.gtimg.cn），
   各 2s 超时、总守卫 3s、60s TTL 缓存；
 - `/api/health` 增加 `data_sources` 与 `runtime_sources`（运行期断源摘要）；
 - `degraded` 只在"两个核心上游全挂"时为 true（单路抖动不噪音化整站）；
 - `checks` 键仍严格等于 {"data_source","ai"}（有既有契约测试锁定）。
 
-测试只 monkeypatch requests.get，不发真实网络。
+2026-11-30 线上复验补正（本文件重点护栏）：
+东财探针原先自己裸发 `requests.get('.../api/qt/ulist.np/get')`，没有生产会话的
+Chrome UA + Referer，被上游按 HTTP 502 拒绝 —— 把"其实可用"的东财误报成不可用。
+现在探针**委托** `src.core.data_source_v2.probe_eastmoney_available()`，与生产
+`_check_em_available()` 共用 `_EM_SESSION` / `/api/qt/stock/get?fields=f12,f43`。
+因此测试也改为按真实网络边界打桩：
+- 东财：替换 `data_source_v2.probe_eastmoney_available`（或 `_EM_SESSION.get`）；
+- 腾讯：替换 `requests.get`。
+全程不发真实网络。
 """
 from __future__ import annotations
 
@@ -20,7 +28,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 _EM_URL_KEY = "eastmoney"
-_TX_URL_KEY = "gtimg"
+_EM_PROD_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 
 
 class _FakeResponse:
@@ -33,18 +41,41 @@ class _FakeResponse:
         return self._payload
 
 
-def _fake_get(eastmoney_ok: bool, tencent_ok: bool):
+# 东财生产端的真实形态：/api/qt/stock/get?secid=1.000001&fields=f12,f43
+_EM_PROD_PAYLOAD = {"rc": 0, "data": {"f12": "000001", "f43": 3210.55}}
+
+
+def _fake_em_probe(eastmoney_ok: bool):
+    """替换 data_source_v2.probe_eastmoney_available 的返回（不打网络）。"""
+
+    def _probe(timeout: float = 2.0) -> dict:
+        if not eastmoney_ok:
+            return {"ok": False, "latency_ms": 2, "error": "ConnectionError"}
+        return {"ok": True, "latency_ms": 5, "error": None}
+
+    return _probe
+
+
+def _fake_tencent_get(tencent_ok: bool):
+    """只承接腾讯请求的 requests.get 替身；东财不该再走裸 requests.get。"""
+
     def _get(url: str, **kwargs):
-        if _EM_URL_KEY in url:
-            if not eastmoney_ok:
-                raise RuntimeError("eastmoney unreachable")
-            return _FakeResponse(payload={"data": {"diff": [{"f2": 3200.0, "f3": 0.5}]}})
-        # 腾讯
+        assert _EM_URL_KEY not in url, (
+            "东财探针不得再使用裸 requests.get —— 缺生产会话 UA/Referer 会被上游 502 拒绝"
+        )
         if not tencent_ok:
             return _FakeResponse(text="forbidden")
         return _FakeResponse(text='v_sh000001="1~上证指数~000001~3200.00~3210.00~3190.00";')
 
     return _get
+
+
+def _install_upstreams(monkeypatch, eastmoney_ok: bool, tencent_ok: bool) -> None:
+    """同时钉住两条上游的网络边界（东财=生产会话函数，腾讯=requests.get）。"""
+    from src.core import data_source_v2
+
+    monkeypatch.setattr(data_source_v2, "probe_eastmoney_available", _fake_em_probe(eastmoney_ok))
+    monkeypatch.setattr("requests.get", _fake_tencent_get(tencent_ok))
 
 
 @pytest.fixture
@@ -82,12 +113,13 @@ def _ready(monkeypatch) -> None:
 
 def test_both_upstreams_ok(monkeypatch, client):
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(True, True))
+    _install_upstreams(monkeypatch, True, True)
 
     body = client.get("/api/health").json()
 
     assert body["data_sources"]["status"] == "ok"
     assert body["data_sources"]["sources"]["eastmoney"]["ok"] is True
+    assert body["data_sources"]["sources"]["eastmoney"]["error"] is None
     assert body["data_sources"]["sources"]["tencent"]["ok"] is True
     assert body["data_sources"]["cached"] is False
     assert body["degraded"] is False
@@ -97,7 +129,7 @@ def test_both_upstreams_ok(monkeypatch, client):
 
 def test_one_upstream_down_is_partial_not_degraded(monkeypatch, client):
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(True, False))
+    _install_upstreams(monkeypatch, True, False)
 
     body = client.get("/api/health").json()
 
@@ -107,9 +139,22 @@ def test_one_upstream_down_is_partial_not_degraded(monkeypatch, client):
     assert body["degraded"] is False
 
 
+def test_eastmoney_down_alone_still_partial(monkeypatch, client):
+    """反向单路：只有东财挂时同样是 partial，不噪音化整站。"""
+    _ready(monkeypatch)
+    _install_upstreams(monkeypatch, False, True)
+
+    body = client.get("/api/health").json()
+
+    assert body["data_sources"]["status"] == "partial"
+    assert body["data_sources"]["sources"]["eastmoney"]["ok"] is False
+    assert body["data_sources"]["sources"]["eastmoney"]["error"] == "ConnectionError"
+    assert body["degraded"] is False
+
+
 def test_both_upstreams_down_marks_degraded(monkeypatch, client):
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(False, False))
+    _install_upstreams(monkeypatch, False, False)
 
     body = client.get("/api/health").json()
 
@@ -120,7 +165,7 @@ def test_both_upstreams_down_marks_degraded(monkeypatch, client):
 
 def test_probe_result_is_cached_within_ttl(monkeypatch, client):
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(True, True))
+    _install_upstreams(monkeypatch, True, True)
 
     first = client.get("/api/health").json()["data_sources"]
     second = client.get("/api/health").json()["data_sources"]
@@ -132,7 +177,7 @@ def test_probe_result_is_cached_within_ttl(monkeypatch, client):
 
 def test_runtime_sources_summary_shape(monkeypatch, client):
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(True, True))
+    _install_upstreams(monkeypatch, True, True)
 
     from src.core import data_health
 
@@ -151,11 +196,13 @@ def test_runtime_sources_summary_shape(monkeypatch, client):
 
 def test_probe_swallows_exceptions_and_reports_error(monkeypatch):
     """探针自身的异常绝不能冒泡成 500，只记 error 字段。"""
+    from src.core import data_source_v2
     from web import api
 
     def _boom(*args, **kwargs):
         raise ValueError("network exploded")
 
+    monkeypatch.setattr(data_source_v2._EM_SESSION, "get", _boom)
     monkeypatch.setattr("requests.get", _boom)
     payload = api._probe_data_sources()
 
@@ -182,6 +229,115 @@ def test_tencent_probe_requires_payload_segments(monkeypatch):
 
 
 # ──────────────────────────────────────────────
+# 东财探针"必须走生产会话/生产端点"（本轮线上 502 缺陷的直接护栏）
+# ──────────────────────────────────────────────
+
+
+def test_health_eastmoney_probe_uses_production_session(monkeypatch, client):
+    """health 的东财探针必须复用生产的 `_EM_SESSION` 与生产端点。
+
+    这是本轮线上缺陷（裸 requests.get → 上游 502 → 东财被误报不可用）的回归护栏：
+    断言被调用的是 `/api/qt/stock/get` 且参数为 `secid=1.000001&fields=f12,f43`。
+    """
+    _ready(monkeypatch)
+    from src.core import data_source_v2
+
+    calls: list[tuple[str, dict]] = []
+
+    def _session_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return _FakeResponse(payload=_EM_PROD_PAYLOAD)
+
+    monkeypatch.setattr(data_source_v2._EM_SESSION, "get", _session_get)
+    # 腾讯仍走 requests.get；若东财还偷偷用裸 requests.get，这个替身会直接断言失败
+    monkeypatch.setattr("requests.get", _fake_tencent_get(True))
+
+    body = client.get("/api/health").json()
+
+    assert body["data_sources"]["sources"]["eastmoney"]["ok"] is True
+    assert len(calls) == 1, f"东财探针请求次数异常: {calls}"
+    url, kwargs = calls[0]
+    assert url == _EM_PROD_URL, f"东财探针端点必须与生产一致，实际 {url}"
+    assert kwargs["params"] == {"secid": "1.000001", "fields": "f12,f43"}
+    assert kwargs["timeout"] == 2.0, "探针超时必须是 health 契约里的 2s"
+
+
+def test_eastmoney_probe_does_not_touch_production_availability_cache(monkeypatch):
+    """探针只读网络，不写 `_EM_AVAILABLE` / `_EM_LAST_CHECK`。
+
+    写缓存会让 health 采样"顺手"改写生产降级状态（health 每 60s 一次，
+    与 em_get 的限流预约无关，一旦互相影响就是两个子系统耦合的隐患）。
+    """
+    from src.core import data_source_v2
+
+    monkeypatch.setattr(data_source_v2, "_EM_AVAILABLE", False)
+    monkeypatch.setattr(data_source_v2, "_EM_LAST_CHECK", 123.0)
+    monkeypatch.setattr(
+        data_source_v2._EM_SESSION,
+        "get",
+        lambda url, **kwargs: _FakeResponse(payload=_EM_PROD_PAYLOAD),
+    )
+
+    result = data_source_v2.probe_eastmoney_available(timeout=2.0)
+
+    assert result["ok"] is True
+    assert result["error"] is None
+    assert isinstance(result["latency_ms"], int)
+    assert data_source_v2._EM_AVAILABLE is False, "probe 不得写 _EM_AVAILABLE"
+    assert data_source_v2._EM_LAST_CHECK == 123.0, "probe 不得写 _EM_LAST_CHECK"
+
+
+def test_probe_eastmoney_available_reports_http_error(monkeypatch):
+    """线上缺陷原样复现：上游按 502 拒绝时报 `HTTP 502`，而不是抛异常。"""
+    from src.core import data_source_v2
+
+    monkeypatch.setattr(
+        data_source_v2._EM_SESSION,
+        "get",
+        lambda url, **kwargs: _FakeResponse(status_code=502),
+    )
+
+    result = data_source_v2.probe_eastmoney_available(timeout=2.0)
+
+    assert result["ok"] is False
+    assert result["error"] == "HTTP 502"
+    assert isinstance(result["latency_ms"], int)
+
+
+def test_probe_eastmoney_available_reports_empty_data(monkeypatch):
+    """200 + `data:{}`（只带 f12 时上游的真实返回）必须判失败。"""
+    from src.core import data_source_v2
+
+    monkeypatch.setattr(
+        data_source_v2._EM_SESSION,
+        "get",
+        lambda url, **kwargs: _FakeResponse(payload={"rc": 0, "data": {}}),
+    )
+
+    result = data_source_v2.probe_eastmoney_available(timeout=2.0)
+
+    assert result["ok"] is False
+    assert result["error"] == "empty data"
+
+
+def test_probe_eastmoney_available_swallows_network_errors(monkeypatch):
+    """网络异常只折算成 error 类型名，绝不向上抛。"""
+    from src.core import data_source_v2
+
+    def _boom(*args, **kwargs):
+        raise ConnectionError("tunnel down")
+
+    monkeypatch.setattr(data_source_v2._EM_SESSION, "get", _boom)
+
+    result = data_source_v2.probe_eastmoney_available(timeout=0.5)
+
+    assert result["ok"] is False
+    assert result["error"] == "ConnectionError"
+    assert isinstance(result["latency_ms"], int)
+    assert set(result.keys()) == {"ok", "latency_ms", "error"}
+
+
+# ──────────────────────────────────────────────
 # 契约护栏：探活参数 / 不泄露密钥 / 探测异常不致 500
 # ──────────────────────────────────────────────
 _SENTINEL_KEY = "sk-QA-SENTINEL-DO-NOT-LEAK-1234567890"
@@ -205,7 +361,7 @@ def test_health_never_leaks_api_key(monkeypatch, client):
     用一次性哨兵值当 API key：只要它出现在响应文本里就是泄露。
     """
     _ready(monkeypatch)
-    monkeypatch.setattr("requests.get", _fake_get(True, True))
+    _install_upstreams(monkeypatch, True, True)
     for env in ("TTA_API_KEY", "TTAPI_API_KEY", "TAVILY_API_KEY", "TINYFISH_API_KEY", "AGNES_API_KEY"):
         monkeypatch.setenv(env, _SENTINEL_KEY)
 
@@ -222,8 +378,14 @@ def test_health_never_leaks_api_key(monkeypatch, client):
 def test_health_returns_200_when_probe_framework_blows_up(monkeypatch, client):
     """探活框架自身异常也必须降级为 data_sources 失败，而不是 500。"""
     _ready(monkeypatch)
-    # 连 requests 模块都拿不到（模拟依赖缺失/网络栈异常）
-    monkeypatch.setattr("requests.get", lambda *a, **k: (_ for _ in ()).throw(OSError("no net")))
+    from src.core import data_source_v2
+
+    def _boom(*args, **kwargs):
+        raise OSError("no net")
+
+    # 连网络栈都拿不到（模拟依赖缺失/网络栈异常）：两条上游同时炸
+    monkeypatch.setattr(data_source_v2._EM_SESSION, "get", _boom)
+    monkeypatch.setattr("requests.get", _boom)
 
     resp = client.get("/api/health")
 
@@ -238,4 +400,3 @@ def test_health_returns_200_when_probe_framework_blows_up(monkeypatch, client):
         assert isinstance(info["error"], str) and info["error"]
     assert "probed_at" in body["data_sources"]
     assert set(body["runtime_sources"].keys()) == {"tracked", "down", "degraded", "unknown"}
-

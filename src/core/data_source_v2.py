@@ -194,6 +194,51 @@ def _check_em_available() -> bool:
         return _EM_AVAILABLE
 
 
+def probe_eastmoney_available(timeout: float = 2.0) -> dict:
+    """用生产同款会话/端点探测 push2，供 /api/health 使用。
+
+    与 _check_em_available() 的唯一区别：不写 _EM_AVAILABLE 缓存、不占用
+    em_get 的请求时间片（health 每 60s 最多一次，无需反爬预约）。
+    返回 {"ok": bool, "latency_ms": int, "error": str|None}。
+
+    存在理由（2026-11-30 线上缺陷）：/api/health 的东财探针原先是裸
+    `requests.get('.../api/qt/ulist.np/get')`，没有 _EM_SESSION 的 Chrome UA +
+    Referer，被上游按 HTTP 502 拒绝 —— 把"其实可用"的东财误报成不可用，
+    健康页失真比不探测更糟。探针必须与生产请求同源同端点。
+    """
+    started = time.monotonic()
+
+    def _elapsed() -> int:
+        return int((time.monotonic() - started) * 1000)
+
+    try:
+        # 与 _check_em_available() 完全一致的会话、端点与参数：
+        # 只带 f12 时上游返回 200 + data:{}，会被误判为不可用，必须带上 f43(cur)。
+        resp = _EM_SESSION.get(
+            "https://push2.eastmoney.com/api/qt/stock/get",
+            params={"secid": "1.000001", "fields": "f12,f43"},
+            timeout=timeout,
+        )
+        latency = _elapsed()
+        if resp.status_code != 200:
+            logger.info(f"EastMoney push2 health probe HTTP {resp.status_code}")
+            return {"ok": False, "latency_ms": latency, "error": f"HTTP {resp.status_code}"}
+        try:
+            body = resp.json()
+        except Exception as e:  # noqa: BLE001 — 探测绝不抛异常给调用方
+            logger.info(f"EastMoney push2 health probe bad json: {type(e).__name__}: {e}")
+            return {"ok": False, "latency_ms": latency, "error": f"bad json: {type(e).__name__}"}
+        # json 可能是 list/None/标量，判据与生产一致：data 为真才算可用
+        data = body.get("data") if isinstance(body, dict) else None
+        if not data:
+            logger.info("EastMoney push2 health probe empty data")
+            return {"ok": False, "latency_ms": latency, "error": "empty data"}
+        return {"ok": True, "latency_ms": latency, "error": None}
+    except Exception as e:  # noqa: BLE001 — 网络/超时/代理异常一律降级为探针失败
+        logger.info(f"EastMoney push2 health probe failed: {type(e).__name__}: {e}")
+        return {"ok": False, "latency_ms": _elapsed(), "error": type(e).__name__}
+
+
 def _ensure_em_checked() -> bool:
     # 2026-11-14: 原实现只在 _EM_AVAILABLE is None 时探测、且不返回结果，
     # 调用方 `not _ensure_em_checked()` 永远为真 —— push2 被无条件判死，

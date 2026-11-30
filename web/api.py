@@ -380,23 +380,33 @@ _PROBE_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="health-probe
 
 
 def _probe_eastmoney() -> dict:
-    """东财 push2 轻量探针：data.diff 非空即 ok。"""
-    import requests
+    """东财 push2 轻量探针：委托生产同款会话/端点（data_source_v2）。
 
+    2026-11-30 线上修复：原实现是裸 `requests.get('.../api/qt/ulist.np/get')`，
+    既没有生产会话（`_EM_SESSION` 带 Chrome UA + `Referer: https://www.eastmoney.com/`）
+    也不是生产端点（`/api/qt/stock/get?secid=1.000001&fields=f12,f43`），
+    被上游按 HTTP 502 拒绝 → 把"其实可用"的东财误报成 unavailable，
+    健康页因此骗人。现在直接复用 data_source_v2 的生产探测函数：
+    请求同源、判据同源（200 且 data 为真），探针才配得上"真实可用性"。
+    """
     started = time.monotonic()
     try:
-        resp = requests.get(
-            "https://push2.eastmoney.com/api/qt/ulist.np/get",
-            params={"fltt": 2, "secids": "1.000001", "fields": "f2,f3"},
-            timeout=_PROBE_TIMEOUT_S,
-        )
-        latency = int((time.monotonic() - started) * 1000)
-        if resp.status_code != 200:
-            return {"ok": False, "latency_ms": latency, "error": f"HTTP {resp.status_code}"}
-        diff = (resp.json() or {}).get("data", {}).get("diff")
-        if not diff:
-            return {"ok": False, "latency_ms": latency, "error": "empty data.diff"}
-        return {"ok": True, "latency_ms": latency, "error": None}
+        # 延迟 import：/api/health 属冷启动首屏路径，模块级 import 会拖慢首响应
+        from src.core.data_source_v2 import probe_eastmoney_available
+
+        result = probe_eastmoney_available(timeout=_PROBE_TIMEOUT_S)
+        if not isinstance(result, dict):
+            raise TypeError(f"unexpected probe result: {type(result).__name__}")
+        latency = result.get("latency_ms")
+        if not isinstance(latency, int):
+            latency = int((time.monotonic() - started) * 1000)
+        ok = bool(result.get("ok"))
+        error = result.get("error")
+        if ok:
+            return {"ok": True, "latency_ms": latency, "error": None}
+        # 失败必须给出非空 error：前端靠它区分"空数据/HTTP 码/网络异常"
+        message = error if isinstance(error, str) and error else "probe failed"
+        return {"ok": False, "latency_ms": latency, "error": message}
     except Exception as e:  # noqa: BLE001 — 探针失败只记录，不冒泡
         return {"ok": False, "latency_ms": int((time.monotonic() - started) * 1000), "error": type(e).__name__}
 
