@@ -195,7 +195,7 @@ async def upload_holdings_file(request: Request, file: UploadFile = File(...)) -
 
     支持:
     - CSV/Excel 文件: 直接解析表格列(代码/名称/占比)
-    - 图片(png/jpg/webp): 调用 agnes-2.0-flash 多模态 OCR 识别持仓截图
+    - 图片(png/jpg/webp): 调用 agnes-3.0-flash 多模态 OCR 识别持仓截图
 
     限流: 3次/分钟/客户端(保护 LLM vision 调用,借鉴 la-deps/slowapi)
     鉴权: 需管理员 token(写操作,避免匿名调用消耗免费 vision 额度)

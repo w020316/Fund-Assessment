@@ -342,6 +342,45 @@ class TestRecognizeHoldingsImage:
             result = ai_service.recognize_holdings_from_image(b"fake", "image/png")
         assert result == []
 
+    def test_default_model_is_agnes_3_0_flash(self, monkeypatch):
+        """默认(未设 AGNES_VISION_MODEL)时发出的 payload model 为 agnes-3.0-flash
+
+        2026-12-01 Bug 修复回归:原默认 agnes-2.0-flash 已下架(HTTP 500),
+        三模型全挂导致持仓截图识别全部失败。
+        """
+        from src.core import ai_service
+        monkeypatch.setenv("AGNES_API_KEY", "sk-test")
+        monkeypatch.delenv("AGNES_VISION_MODEL", raising=False)
+        monkeypatch.delenv("AGNES_VISION_MODEL_FALLBACK", raising=False)
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"holdings": []}'}}]
+        }
+        mock_resp.raise_for_status.return_value = None
+        with patch.object(ai_service.requests, "post", return_value=mock_resp) as mock_post:
+            ai_service.recognize_holdings_from_image(b"fake", "image/png")
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["model"] == "agnes-3.0-flash"
+
+    def test_deprecated_env_model_corrected_via_d11_table(self, monkeypatch):
+        """残留旧 env AGNES_VISION_MODEL=agnes-2.0-flash 时被 D11 纠正表纠正为 agnes-3.0-flash
+
+        2026-12-01 Bug 修复回归:vision 链路此前未接入 correct_model_id,
+        线上 env 残留已下架 ID 时直接发出导致 HTTP 500。
+        """
+        from src.core import ai_service
+        monkeypatch.setenv("AGNES_API_KEY", "sk-test")
+        monkeypatch.setenv("AGNES_VISION_MODEL", "agnes-2.0-flash")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"holdings": []}'}}]
+        }
+        mock_resp.raise_for_status.return_value = None
+        with patch.object(ai_service.requests, "post", return_value=mock_resp) as mock_post:
+            ai_service.recognize_holdings_from_image(b"fake", "image/png")
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["model"] == "agnes-3.0-flash"
+
 
 class TestXlsxBombGuard:
     """xlsx 解压炸弹防护（2026-10-26 P2 修复回归）

@@ -15,6 +15,10 @@ from loguru import logger
 
 from src.core.data_validator import get_data_validator
 
+# D11 纠正表(2026-12-01):vision 链路接入,把 env 残留的已下架模型 ID 自动纠正。
+# llm_task_tier 是零依赖纯函数模块(不 import src.core 其他模块),无循环导入风险。
+from src.core.llm_task_tier import correct_model_id
+
 from src.core.data_source_v2 import (
     _parallel_fetch,
     get_capital_flow_detail,
@@ -609,7 +613,11 @@ def _call_ttapi_direct(messages: list[dict[str, str]], model: str = _DEFAULT_MOD
         raise
 
 
-# ===== 持仓截图识别(agnes-2.0-flash vision,免费多模态) =====
+# ===== 持仓截图识别(agnes-3.0-flash vision,免费多模态) =====
+# Bug 修复(2026-12-01):vision 链路此前未接入 D11 纠正表(KNOWN_MODEL_REPLACEMENTS),
+# 主模型默认 agnes-2.0-flash 已下架(HTTP 500)、兜底 agnes-2.0-lite 已 404,
+# 三模型全挂 → 返回 [] → 上传识别全部失败。现改用 agnes-3.0-flash(实测 vision 正常),
+# 并对所有 env 解析出的模型 ID 调用 correct_model_id 做第二道保险。
 
 # 持仓识别 prompt:要求模型从截图提取持仓明细,返回严格 JSON
 # P1 改进(2026-08-01):增强 prompt 鲁棒性,支持更多格式,明确输出约束
@@ -649,7 +657,7 @@ def vision_ocr_available() -> bool:
 
 
 def recognize_holdings_from_image(image_bytes: bytes, mime_type: str = "image/png") -> list[dict[str, Any]]:
-    """通过 agnes-2.0-flash 多模态识别持仓截图
+    """通过 agnes-3.0-flash 多模态识别持仓截图
 
     直接调用 Agnes OpenAI 兼容接口(绕过 llm_router):
     - llm_router 的 _llm_cache 以 messages 为 key,多模态 content 含 base64 不可哈希
@@ -686,10 +694,21 @@ def recognize_holdings_from_image(image_bytes: bytes, mime_type: str = "image/pn
 
     base_url = os.getenv("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
     # P1 修复(2026-08-01):增加备用模型列表,主模型失败时自动降级
-    primary_model = os.getenv("AGNES_VISION_MODEL", "agnes-2.0-flash")
+    # Bug 修复(2026-12-01):默认模型改为 agnes-3.0-flash(主)→ agnes-3.0-flash(兜底1)
+    # → agnes-3.0-flash(末位兜底),去重后实际单模型链。所有 env 解析出的 ID 走
+    # D11 纠正表,线上残留的 agnes-2.0-flash 等已下架 ID 会被自动纠正。
+    # 注:兜底不用 agnes-3.0-pro(2026-12-01 实测 HTTP 403 insufficient_user_quota,
+    # 免费额度不含 pro 系列),也不用 agnes-2.5-flash(D5:慢且判题差)。
+    # 保留多模型循环结构:将来账号升级或平台新增免费 vision 模型时,
+    # 只需改 AGNES_VISION_MODEL_FALLBACK env,无需改代码。
+    primary_model = correct_model_id(
+        "agnes", os.getenv("AGNES_VISION_MODEL", "agnes-3.0-flash"), warn=logger.warning
+    )
     fallback_models = [
-        os.getenv("AGNES_VISION_MODEL_FALLBACK", "agnes-2.0-lite"),
-        "agnes-2.0-flash",  # 兜底
+        correct_model_id(
+            "agnes", os.getenv("AGNES_VISION_MODEL_FALLBACK", "agnes-3.0-flash"), warn=logger.warning
+        ),
+        correct_model_id("agnes", "agnes-3.0-flash", warn=logger.warning),  # 末位兜底
     ]
     # 去重,确保主模型优先
     models = [primary_model] + [m for m in fallback_models if m and m != primary_model]
