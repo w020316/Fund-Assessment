@@ -28,12 +28,19 @@
   function buildTargetData(advice) {
     if (!advice) return null;
     var adv = advice.advice || {};
+    /* M6(2026-12-01): 缺失字段传 null 而不是 0 —— 此后端 prompt 会显式标
+       「缺失(上游未返回)」并指示 AI fail-closed; 传 0 会诱导 AI 输出
+       "净值为0,数据异常"的空转建议。基金净值不可能为 0, nav<=0 一律视为缺失。 */
+    var nav = (advice.nav != null && advice.nav !== '') ? advice.nav : advice.current_nav;
+    var navNum = (typeof nav === 'number' && nav > 0) ? nav : null;
+    var chgNum = (typeof advice.change_pct === 'number') ? advice.change_pct : null;
+    var pnlNum = (typeof advice.pnl_pct === 'number') ? advice.pnl_pct : null;
     return {
       fund_name: advice.fund_name || advice.name || '',
       fund_code: advice.fund_code || advice.code || '',
-      current_nav: advice.nav || advice.current_nav || 0,
-      change_pct: advice.change_pct || 0,
-      pnl_pct: advice.pnl_pct || 0,
+      current_nav: navNum,
+      change_pct: chgNum,
+      pnl_pct: pnlNum,
       decision: adv.action || advice.action || ''
     };
   }

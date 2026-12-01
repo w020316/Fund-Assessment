@@ -435,23 +435,43 @@ def ai_generate_script(
         {"source": "ai"|"fallback", "content": str, "scene": str, "target_type": str}
     """
     # 构建 LLM prompt
+    # M6(2026-12-01): 缺失字段必须显式标「缺失」而不是 0 —— 此前上游冷启动时
+    # nav/change_pct 传 0, prompt 里"当前净值: 0"导致 AI 输出"数据显示为0,数据
+    # 存在异常"的空转建议。对齐 ai_service 的既有约定(缺失 ≠ 0, 不编造数值)。
+    def _num_or_missing(v, positive_only: bool = False, suffix: str = "") -> str:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "缺失(上游未返回)"
+        if positive_only and f <= 0:
+            return "缺失(上游未返回)"
+        return f"{f:g}{suffix}"
+
     if target_type == "fund":
         name = target_data.get("fund_name", target_data.get("name", "该基金"))
         code = target_data.get("fund_code", target_data.get("code", ""))
-        nav = target_data.get("current_nav", target_data.get("nav", 0))
-        change_pct = target_data.get("change_pct", 0)
-        pnl_pct = target_data.get("pnl_pct", 0)
+        nav = target_data.get("current_nav", target_data.get("nav"))
+        change_pct = target_data.get("change_pct")
+        pnl_pct = target_data.get("pnl_pct")
         decision = target_data.get("decision", "")
+        nav_line = _num_or_missing(nav, positive_only=True)
+        chg_line = _num_or_missing(change_pct, suffix="%")
+        pnl_line = _num_or_missing(pnl_pct, suffix="%")
+        data_warning = ""
+        if any("缺失" in x for x in (nav_line, chg_line)):
+            data_warning = ("\n注意: 标注「缺失」的字段是上游未返回, 不是 0。"
+                            "若当前净值或当日涨跌缺失, 请在开头明确说明基金数据暂不完整, "
+                            "只建议观望并等数据恢复, 不要给出加仓/减仓等具体操作方向。\n")
 
         prompt = f"""你是一位专业的基金投资顾问。基于以下基金数据,生成一段简短的投资建议话术(100-200字):
 
 基金名称: {name}({code})
-当前净值: {nav}
-当日涨跌: {change_pct}%
-持仓收益: {pnl_pct}%
+当前净值: {nav_line}
+当日涨跌: {chg_line}
+持仓收益: {pnl_line}
 参考决策: {decision}
 场景提示: {scene or '综合分析'}
-
+{data_warning}
 要求:
 1. 语气专业但易懂,避免"AI"等词汇
 2. 结合数据给出明确建议(加仓/减仓/持有/观望)
@@ -461,18 +481,26 @@ def ai_generate_script(
     else:
         name = target_data.get("stock_name", target_data.get("name", "该股票"))
         code = target_data.get("stock_code", target_data.get("code", ""))
-        price = target_data.get("current_price", target_data.get("price", 0))
-        change_pct = target_data.get("change_pct", 0)
-        pnl_pct = target_data.get("pnl_pct", 0)
+        price = target_data.get("current_price", target_data.get("price"))
+        change_pct = target_data.get("change_pct")
+        pnl_pct = target_data.get("pnl_pct")
+        price_line = _num_or_missing(price, positive_only=True)
+        chg_line = _num_or_missing(change_pct, suffix="%")
+        pnl_line = _num_or_missing(pnl_pct, suffix="%")
+        data_warning = ""
+        if any("缺失" in x for x in (price_line, chg_line)):
+            data_warning = ("\n注意: 标注「缺失」的字段是上游未返回, 不是 0。"
+                            "若当前价格或当日涨跌缺失, 请在开头明确说明数据暂不完整, "
+                            "只建议观望并等数据恢复, 不要给出买卖等具体操作方向。\n")
 
         prompt = f"""你是一位专业的股票投资顾问。基于以下个股数据,生成一段简短的投资建议话术(100-200字):
 
 股票名称: {name}({code})
-当前价格: {price}
-当日涨跌: {change_pct}%
-持仓收益: {pnl_pct}%
+当前价格: {price_line}
+当日涨跌: {chg_line}
+持仓收益: {pnl_line}
 场景提示: {scene or '综合分析'}
-
+{data_warning}
 要求:
 1. 语气专业但易懂,避免"AI"等词汇
 2. 结合数据给出明确建议

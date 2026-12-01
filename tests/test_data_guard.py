@@ -1305,11 +1305,12 @@ class TestMigrationSnapshotMarketSentiment:
             "rise_count": 1236, "fall_count": 3925, "flat_count": 133,
             "sentiment": "偏空", "ratio": 0.233, "basis": "counts",
             "counts_available": True, "counts_basis": "counts",
+            "counts_source": "eastmoney",
         }
         m_cache.assert_called_once_with("market_sentiment", out, 30)
 
     def test_facade_index_proxy_snapshot(self):
-        """东财全失败 → 腾讯 sh000001 -1.08% → index_proxy / 计数 None(非 0)。"""
+        """东财全失败 + 乐咕回退也不可用 → 腾讯 sh000001 -1.08% → index_proxy。"""
         from src.core import data_source_v2 as ds2
         from src.core.data_guard.providers import tencent as tp
 
@@ -1318,6 +1319,7 @@ class TestMigrationSnapshotMarketSentiment:
         text = f'v_sh000001="{"~".join(values)}";'
         fake_resp = type("R", (), {"encoding": "", "text": text})()
         with patch.object(ds2, "em_get", side_effect=RuntimeError("em down")), \
+             patch.object(ds2, "_market_breadth_legu", return_value=None), \
              patch.object(tp.requests, "get", return_value=fake_resp), \
              patch.object(ds2, "_cache_get", return_value=None), \
              patch.object(ds2, "_cache_set"):
@@ -1326,6 +1328,7 @@ class TestMigrationSnapshotMarketSentiment:
             "rise_count": None, "fall_count": None, "flat_count": None,
             "sentiment": "偏空", "ratio": 0.35, "basis": "index_proxy",
             "counts_available": False, "counts_basis": "unavailable",
+            "counts_source": None,
         }
 
 

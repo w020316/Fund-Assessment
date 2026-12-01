@@ -174,9 +174,12 @@ class TestSectorRankingFullPages:
         assert sum(1 for r in rows if r["change_pct"] == 0) == 1
 
     def test_page_failure_fails_closed(self, monkeypatch):
-        """第 3 页抛异常 → 返回 [](评分侧据此 available=False / score=50)。
+        """第 3 页抛异常 → 新浪全量回退也不可用 → 返回 []。
 
-        绝不能用前两页(全是上涨板块)算比例 —— 那正是恒 100 的成因。
+        M6(2026-12-01): EM 分页失败会先尝试新浪行业口径全量回退(独立测试类
+        覆盖);本用例锁定的是「回退也不可用时 fail-closed」—— 绝不能用前两页
+        (全是上涨板块)算比例, 那正是恒 100 的成因。测试必须 patch 掉回退源,
+        否则会打真网(CI 禁网)。
         """
         sizes = [100, 100, 100, 100, 96]
 
@@ -187,13 +190,16 @@ class TestSectorRankingFullPages:
             return _PageResp(sizes[pn - 1], 496, 50)
 
         monkeypatch.setattr(ds2, "em_get", fake_em_get)
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.sina.fetch_sector_fund_all_raw",
+            lambda fenlei, max_pages=4: [])
         monkeypatch.setattr(ds2, "_cache_get", lambda key: None)
         monkeypatch.setattr(ds2, "_cache_set", lambda key, val, ttl: None)
 
         assert ds2.get_sector_ranking_full() == []
 
     def test_short_page_list_fails_closed(self, monkeypatch):
-        """上游 total 说 496 但只给了 2 页就空 → 视为部分数据, 同样 fail-closed。"""
+        """上游 total 说 496 但只给了 2 页就空 → 视为部分数据, 回退失败同样 fail-closed。"""
         def fake_em_get(url, params=None, **kwargs):
             pn = int((params or {}).get("pn", 1))
             if pn > 2:
@@ -201,6 +207,9 @@ class TestSectorRankingFullPages:
             return _PageResp(100, 496, 50)
 
         monkeypatch.setattr(ds2, "em_get", fake_em_get)
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.sina.fetch_sector_fund_all_raw",
+            lambda fenlei, max_pages=4: [])
         monkeypatch.setattr(ds2, "_cache_get", lambda key: None)
         monkeypatch.setattr(ds2, "_cache_set", lambda key, val, ttl: None)
 

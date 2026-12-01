@@ -563,3 +563,208 @@ class TestMarketBreadthCounts:
         assert out["counts_available"] is True
         assert out["sentiment"] == "偏空"
         assert out["ratio"] == 0.0
+
+
+# ============================================================
+# M6(2026-12-01): 乐咕乐股全市场涨跌家数回退
+# 根因: push2.eastmoney.com 从 Render 出口不可达(实测 2026-11-30),
+# EM ulist 聚合家数失效 → market_sentiment 长期降级 index_proxy。
+# ============================================================
+
+
+class TestMarketBreadthLeguFallback:
+    """EM 网络级失败 → 乐咕独立源回退; EM 逻辑级失败(partial)不回退。"""
+
+    @staticmethod
+    def _patch_no_cache(monkeypatch):
+        monkeypatch.setattr(ds2, "_cache_get", lambda key: None)
+        monkeypatch.setattr(ds2, "_cache_set", lambda key, val, ttl: None)
+
+    def test_em_down_falls_back_to_legu(self, monkeypatch):
+        """EM 全挂(clist 抛异常) → 乐咕 1391/3666/159 → counts, 来源 legulegu。"""
+        self._patch_no_cache(monkeypatch)
+
+        def raise_em(url, params=None, **kw):
+            raise RuntimeError("push2 unreachable")
+        monkeypatch.setattr(ds2, "em_get", raise_em)
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.legu.fetch_market_activity_legu_raw",
+            lambda: {"rise": 1391, "fall": 3666, "flat": 159,
+                     "limit_up": 70, "limit_down": 20, "stat_date": "2026-12-01"},
+        )
+
+        out = ds2.get_market_sentiment()
+
+        assert out["rise_count"] == 1391
+        assert out["fall_count"] == 3666
+        assert out["flat_count"] == 159
+        assert out["counts_available"] is True
+        assert out["counts_basis"] == "counts"
+        assert out["basis"] == "counts"
+        assert out["counts_source"] == "legulegu"
+        # 1391/5216 = 0.2667 → 偏空
+        assert out["sentiment"] == "偏空"
+        assert out["ratio"] == pytest.approx(1391 / 5216, abs=1e-3)
+
+    def test_em_down_and_legu_invalid_falls_to_index_proxy(self, monkeypatch):
+        """EM 挂 + 乐咕自洽校验不过(None) → 指数代理, counts_source 回 None。"""
+        self._patch_no_cache(monkeypatch)
+
+        def raise_em(url, params=None, **kw):
+            raise RuntimeError("push2 unreachable")
+        monkeypatch.setattr(ds2, "em_get", raise_em)
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.legu.fetch_market_activity_legu_raw",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.tencent.fetch_index_change_pct_raw",
+            lambda codes: {"sh000001": 0.5},
+        )
+
+        out = ds2.get_market_sentiment()
+
+        assert out["counts_available"] is False
+        assert out["basis"] == "index_proxy"
+        assert out["counts_source"] is None
+        assert out["counts_basis"] == "unavailable"
+
+    def test_partial_sample_does_not_fall_back_to_legu(self, monkeypatch):
+        """EM 在线但 coverage 自洽失败(partial_sample) → 不混入乐咕口径。
+
+        EM"逻辑级"失败是口径问题不是可达性问题;乐咕与 EM 口径不同,
+        混用会掩盖 EM 侧异常 —— 保持指数代理兜底。
+        """
+        self._patch_no_cache(monkeypatch)
+        legu_called = {"n": 0}
+
+        def fake_em_get(url, params=None, **kw):
+            if "ulist.np" in url:
+                return _FakeResp({"data": {"diff": [{"f104": 300, "f105": 700, "f106": 30}]}})
+            return _FakeResp({"data": {"total": 4000, "diff": []}})
+        monkeypatch.setattr(ds2, "em_get", fake_em_get)
+        monkeypatch.setattr(ds2, "_bj_exchange_total", lambda: None)
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.legu.fetch_market_activity_legu_raw",
+            lambda: legu_called.update(n=legu_called["n"] + 1) or None,
+        )
+
+        out = ds2.get_market_sentiment()
+
+        assert out["counts_available"] is False
+        assert out["counts_basis"] == "partial_sample"
+        assert legu_called["n"] == 0, "partial_sample 不得触发乐咕回退"
+
+
+# ============================================================
+# M6(2026-12-01): sector_ranking_full 新浪行业口径全量回退
+# 根因: EM push2 分页(clist)在 Render 恒失败 → sector_rotation /
+# capital_flow 维度长期缺失。回退口径 = 新浪行业全集(实测 154 个)。
+# ============================================================
+
+
+class TestSectorRankingFullSinaFallback:
+    def _patch_cache(self, monkeypatch):
+        monkeypatch.setattr(ds2, "_cache_get", lambda key: None)
+        monkeypatch.setattr(ds2, "_cache_set", lambda key, val, ttl: None)
+
+    def test_em_pages_fail_falls_back_to_sina_full(self, monkeypatch):
+        """EM 分页失败 → 新浪全量(>50 行, 不截断);来源标注 sina。"""
+        self._patch_cache(monkeypatch)
+        monkeypatch.setattr(ds2, "_fetch_sector_ranking_pages", lambda: [])
+        sina_rows = [
+            {"code": f"new_{i}", "name": f"板块{i}", "change_pct": (i % 3) - 1.0,
+             "price": 1.0, "main_net_inflow": 1e8 * i,
+             "main_inflow_pct": 0.0, "super_large_net": 0, "super_large_pct": 0,
+             "large_net": 0, "large_pct": 0, "medium_net": 0, "medium_pct": 0,
+             "small_net": 0, "small_pct": 0}
+            for i in range(154)
+        ]
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.sina.fetch_sector_fund_all_raw",
+            lambda fenlei, max_pages=4: sina_rows,
+        )
+
+        rows = ds2.get_sector_ranking_full()
+
+        assert len(rows) == 154, "全量回退不得截断"
+
+    def test_em_fail_and_sina_fail_returns_empty(self, monkeypatch):
+        """EM 挂 + 新浪挂 → [](fail-closed 不变)。"""
+        self._patch_cache(monkeypatch)
+        monkeypatch.setattr(ds2, "_fetch_sector_ranking_pages", lambda: [])
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.sina.fetch_sector_fund_all_raw",
+            lambda fenlei, max_pages=4: [],
+        )
+        assert ds2.get_sector_ranking_full() == []
+
+    def test_em_success_does_not_call_sina(self, monkeypatch):
+        """EM 正常 → 不触发新浪回退。"""
+        self._patch_cache(monkeypatch)
+        em_rows = [{"code": "BK0001", "name": "x", "change_pct": 1.0, "price": 1.0,
+                    "main_net_inflow": 0, "main_inflow_pct": 0,
+                    "super_large_net": 0, "super_large_pct": 0, "large_net": 0,
+                    "large_pct": 0, "medium_net": 0, "medium_pct": 0,
+                    "small_net": 0, "small_pct": 0}]
+        monkeypatch.setattr(ds2, "_fetch_sector_ranking_pages", lambda: em_rows)
+        sina_called = {"n": 0}
+
+        def fake_sina(fenlei, max_pages=4):
+            sina_called["n"] += 1
+            return []
+        monkeypatch.setattr(
+            "src.core.data_guard.providers.sina.fetch_sector_fund_all_raw", fake_sina,
+        )
+        rows = ds2.get_sector_ranking_full()
+        assert rows == em_rows
+        assert sina_called["n"] == 0
+
+
+class TestLeguProviderParsing:
+    """乐咕 provider 解析体: 行映射/自洽校验。"""
+
+    def test_valid_rows_pass(self, monkeypatch):
+        import pandas as pd
+        from src.core.data_guard.providers import legu
+
+        df = pd.DataFrame([
+            {"item": "上涨", "value": "1391.0"},
+            {"item": "下跌", "value": "3666.0"},
+            {"item": "平盘", "value": "159.0"},
+            {"item": "涨停", "value": "70.0"},
+            {"item": "跌停", "value": "20.0"},
+            {"item": "活跃度", "value": "26.63%"},
+            {"item": "统计日期", "value": "2026-12-01 14:50:00"},
+        ])
+
+        class _FakeAK:
+            @staticmethod
+            def stock_market_activity_legu():
+                return df
+        fake_module = _FakeAK()
+        monkeypatch.setitem(__import__("sys").modules, "akshare", fake_module)
+
+        out = legu.fetch_market_activity_legu_raw()
+        assert out is not None
+        assert out["rise"] == 1391 and out["fall"] == 3666 and out["flat"] == 159
+        assert out["limit_up"] == 70 and out["limit_down"] == 20
+        assert out["stat_date"] == "2026-12-01 14:50:00"
+
+    def test_tiny_totals_fail_self_check(self, monkeypatch):
+        import pandas as pd
+        from src.core.data_guard.providers import legu
+
+        df = pd.DataFrame([
+            {"item": "上涨", "value": "3.0"},
+            {"item": "下跌", "value": "2.0"},
+            {"item": "平盘", "value": "1.0"},
+        ])
+
+        class _FakeAK:
+            @staticmethod
+            def stock_market_activity_legu():
+                return df
+        monkeypatch.setitem(__import__("sys").modules, "akshare", _FakeAK())
+
+        assert legu.fetch_market_activity_legu_raw() is None

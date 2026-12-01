@@ -981,11 +981,34 @@ def _map_sector_row(item: dict) -> dict:
     }
 
 
+def _get_sector_ranking_sina_full() -> list[dict]:
+    """新浪行业口径**全量**板块(M6 2026-12-01): 请求+解析在
+    data_guard.providers.sina.fetch_sector_fund_all_raw(分页拉满 154 个行业)。
+
+    与展示路径 `_get_sector_ranking_sina_fund`(top50)的区别: 不截断 ——
+    评分分母必须是全量, "排序榜前 N 当全集"是 r6 以来连续踩坑的反模式。
+    """
+    try:
+        from src.core.data_guard.providers.sina import fetch_sector_fund_all_raw
+
+        rows = fetch_sector_fund_all_raw(2)
+        if rows:
+            _mark_source("sector_ranking_full", "sina")
+        return rows
+    except Exception as e:
+        logger.warning(f"_get_sector_ranking_sina_full failed: {e}")
+        return []
+
+
 def get_sector_ranking_full() -> list[dict]:
     """**全量**行业板块(分页), 专供评分(分母必须是全量)。
 
     任一页失败 → 返回 `[]`(fail-closed): 绝不拿部分页算"上涨板块占比"。
     与 `get_sector_ranking` 共用 A-15 的进程内单飞锁, 但用独立缓存键 + 30s TTL。
+
+    M6(2026-12-01): push2.eastmoney.com 从 Render 出口不可达(实测 2026-11-30) →
+    EM 分页恒失败 → 评分四维里 sector_rotation/capital_flow 长期"缺"。
+    增加新浪行业口径全量回退(154 个行业, 独立口径, source 标注"sina")。
     """
     cache_key = "sector_ranking_full"
     cached = _cache_get(cache_key)
@@ -996,6 +1019,12 @@ def get_sector_ranking_full() -> list[dict]:
         if cached is not None:
             return cached
         rows = _fetch_sector_ranking_pages()
+        if not rows:
+            # M6: EM 分页网络级失败 → 新浪行业口径全量回退(独立完整口径, 不是
+            # 东财的部分页); 新浪也失败才真正返回 [](fail-closed 不变)。
+            rows = _get_sector_ranking_sina_full()
+            if rows:
+                logger.info(f"sector_ranking_full EM 失败, 使用新浪行业口径全量 {len(rows)} 个板块")
         # 60s(比展示路径的 30s 长一倍): 全量 5 页冷路径实测 3.4~9.0s(上游抖动),
         # 而板块涨跌是慢变量, 60s 内变化可忽略; 30s 会让约一半请求都走冷路径。
         _cache_set(cache_key, rows, 60)
@@ -1762,6 +1791,23 @@ def _market_breadth_counts() -> tuple[int, int, int] | None:
     return total_up, total_down, total_flat
 
 
+def _market_breadth_legu() -> tuple[int, int, int] | None:
+    """乐咕乐股全市场涨跌家数回退(M6 2026-12-01): EM push2 从 Render 出口
+    不可达(实测 2026-11-30), ulist 聚合家数随之失效 → 情绪长期降级 index_proxy。
+    乐咕是独立于东财的全市场统计(上涨/下跌/平盘), 请求+解析在
+    data_guard.providers.legu.fetch_market_activity_legu_raw(自洽校验在那里)。"""
+    try:
+        from src.core.data_guard.providers.legu import fetch_market_activity_legu_raw
+
+        values = fetch_market_activity_legu_raw()
+    except Exception as e:
+        logger.warning(f"legu breadth fallback failed: {e}")
+        return None
+    if not values:
+        return None
+    return values["rise"], values["fall"], values["flat"]
+
+
 def get_market_sentiment() -> dict:
     cached = _cache_get("market_sentiment")
     if cached is not None:
@@ -1778,8 +1824,12 @@ def get_market_sentiment() -> dict:
         # 两者必须分开: 家数对不上而由指数代理出结论时, basis=index_proxy 是准确的,
         # 但"家数只统计到一部分"这件事不能因此丢失。
         "counts_basis": "unavailable",
+        # M6: 家数来源("eastmoney" / "legulegu" / None), 供排障与前端标注口径
+        "counts_source": None,
     }
     counts_basis = "unavailable"   # 家数状态的唯一真值源(指数代理重建 result 时靠它兜住)
+    counts_source: str | None = None
+    counts: tuple[int, int, int] | None = None
     try:
         # clist 只用来拿**总家数**(自洽校验的分母), 不再用它统计涨跌家数:
         # pz 有服务端上限(实测 pz=6000 仍只回 100 行)且 fid=f3 降序 → 前 100 行
@@ -1797,6 +1847,7 @@ def get_market_sentiment() -> dict:
                 "sentiment": "--", "ratio": 0.5,
                 "basis": "partial_sample", "counts_available": False,
                 "counts_basis": counts_basis,
+                "counts_source": None,
             }
         else:
             rise, fall, flat = breadth
@@ -1818,28 +1869,65 @@ def get_market_sentiment() -> dict:
                     "sentiment": "--", "ratio": 0.5,
                     "basis": "partial_sample", "counts_available": False,
                     "counts_basis": counts_basis,
+                    "counts_source": None,
                 }
             elif counted > 0:
-                ratio = rise / counted
-                if ratio > 0.6:
-                    label = "偏多"
-                elif ratio < 0.4:
-                    label = "偏空"
-                else:
-                    label = "中性"
-                result = {
-                    "rise_count": rise,
-                    "fall_count": fall,
-                    "flat_count": flat,
-                    "sentiment": label,
-                    "ratio": round(ratio, 3),
-                    "basis": "counts",
-                    "counts_available": True,
-                    "counts_basis": "counts",
-                }
+                counts = (rise, fall, flat)
                 counts_basis = "counts"
+                counts_source = "eastmoney"
     except Exception as e:
+        # EM 网络级失败(push2 不可达): counts_basis 保持 unavailable,
+        # 下面先试乐咕全市场回退, 再退指数代理
         logger.warning(f"get_market_sentiment em failed: {e}")
+    if counts is None and counts_basis == "unavailable":
+        # M6: EM 网络级失败 → 乐咕独立源回退(自身带自洽校验, 拿不到 → 指数代理)。
+        # 注意: EM "逻辑级"失败(partial_sample, EM 在线但数据不自洽)不回退 ——
+        # 那是口径问题不是可达性问题, 乐咕口径与 EM 不同, 混用会掩盖异常。
+        legu = _market_breadth_legu()
+        if legu is not None:
+            rise, fall, flat = legu
+            counted = rise + fall + flat
+            ratio = rise / counted if counted > 0 else 0.5
+            if ratio > 0.6:
+                label = "偏多"
+            elif ratio < 0.4:
+                label = "偏空"
+            else:
+                label = "中性"
+            counts = legu
+            counts_basis = "counts"
+            counts_source = "legulegu"
+            result = {
+                "rise_count": rise,
+                "fall_count": fall,
+                "flat_count": flat,
+                "sentiment": label,
+                "ratio": round(ratio, 3),
+                "basis": "counts",
+                "counts_available": True,
+                "counts_basis": counts_basis,
+                "counts_source": counts_source,
+            }
+    if counts is not None and counts_source == "eastmoney":
+        rise, fall, flat = counts
+        ratio = rise / (rise + fall + flat)
+        if ratio > 0.6:
+            label = "偏多"
+        elif ratio < 0.4:
+            label = "偏空"
+        else:
+            label = "中性"
+        result = {
+            "rise_count": rise,
+            "fall_count": fall,
+            "flat_count": flat,
+            "sentiment": label,
+            "ratio": round(ratio, 3),
+            "basis": "counts",
+            "counts_available": True,
+            "counts_basis": counts_basis,
+            "counts_source": counts_source,
+        }
     if result["sentiment"] == "--":
         try:
             # M4-D: 指数涨跌幅的请求+解析在 providers.tencent.fetch_index_change_pct_raw,
@@ -1860,6 +1948,7 @@ def get_market_sentiment() -> dict:
     # 指数代理分支会整体重建 result(不带 counts_basis), 用局部变量回写,
     # 否则"只统计到一部分"这件事会被抹成 unavailable
     result["counts_basis"] = counts_basis
+    result["counts_source"] = counts_source
     _cache_set("market_sentiment", result, 30)
     return result
 

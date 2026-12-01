@@ -176,31 +176,90 @@ def fetch_sector_fund_raw(fenlei: int) -> list[dict]:
         return []
     result: list[dict] = []
     for item in items:
-        code = _safe_str(item.get("category"))
-        name = _safe_str(item.get("name"))
-        if not code or not name:
-            continue
-        result.append({
-            "code": code,
-            "name": name,
-            "change_pct": round(_safe_float(item.get("avg_changeratio")) * 100, 2),
-            "price": round(_safe_float(item.get("avg_price")), 2),
-            "main_net_inflow": _safe_float(item.get("netamount")),
-            "main_inflow_pct": round(_safe_float(item.get("ratioamount")) * 100, 2),
-            "super_large_net": 0,
-            "super_large_pct": 0,
-            "large_net": 0,
-            "large_pct": 0,
-            "medium_net": 0,
-            "medium_pct": 0,
-            "small_net": 0,
-            "small_pct": 0,
-        })
+        mapped = _map_sina_fund_row(item)
+        if mapped is not None:
+            result.append(mapped)
     if not result:
         return []
     # 与东财口径对齐：按涨跌幅降序，而非上游的净流入排序
     result.sort(key=lambda x: x["change_pct"], reverse=True)
     return result[:50]
+
+
+def _map_sina_fund_row(item: dict) -> dict | None:
+    """新浪板块资金单行 → 统一板块行;code/name 缺失返回 None(调用方跳过)。"""
+    code = _safe_str(item.get("category"))
+    name = _safe_str(item.get("name"))
+    if not code or not name:
+        return None
+    return {
+        "code": code,
+        "name": name,
+        "change_pct": round(_safe_float(item.get("avg_changeratio")) * 100, 2),
+        "price": round(_safe_float(item.get("avg_price")), 2),
+        "main_net_inflow": _safe_float(item.get("netamount")),
+        "main_inflow_pct": round(_safe_float(item.get("ratioamount")) * 100, 2),
+        "super_large_net": 0,
+        "super_large_pct": 0,
+        "large_net": 0,
+        "large_pct": 0,
+        "medium_net": 0,
+        "medium_pct": 0,
+        "small_net": 0,
+        "small_pct": 0,
+    }
+
+
+# M6(2026-12-01) 实测: 新浪行业口径(fenlei=2) num=100 第 1 页 100 行、第 2 页 54 行
+# → 全集 154 个板块。单页 top-N 当全集正是 r6 以来反复踩的"排序榜前 N"反模式。
+_SECTOR_FUND_PAGE_SIZE = 100
+_SECTOR_FUND_MAX_PAGES = 4  # 154 → 2 页;上限防上游 total 异常时失控
+
+
+def fetch_sector_fund_all_raw(fenlei: int, max_pages: int = _SECTOR_FUND_MAX_PAGES) -> list[dict]:
+    """新浪板块资金**分页全量**: 拉满该口径的板块全集(行业口径实测 154 个)。
+
+    与 ``fetch_sector_fund_raw``(top50 展示)的区别: 分页拉满、**不截断**。
+    fail-closed: 任一页请求失败/响应形状异常 → 返回 [](绝不拿部分页冒充全集);
+    末页行数 < 单页上限视为自然终止(全集拉满)。
+
+    供 ``data_source_v2.get_sector_ranking_full`` 在东财 push2 分页不可达时回退
+    (评分分母必须是全量, 但允许是"新浪行业口径的全量"—— 口径切换由 source 标注)。
+    """
+    url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://finance.sina.com.cn/",
+    }
+    result: list[dict] = []
+    seen: set[str] = set()
+    for page in range(1, max_pages + 1):
+        resp = requests.get(url, params={
+            "page": page, "num": _SECTOR_FUND_PAGE_SIZE, "sort": "netamount",
+            "asc": 0, "fenlei": fenlei,
+        }, timeout=6, headers=headers)
+        items = resp.json()
+        if not isinstance(items, list):
+            return []  # fail-closed
+        if not items:
+            break  # 自然终止
+        new_rows = 0
+        for item in items:
+            mapped = _map_sina_fund_row(item)
+            if mapped is None or mapped["code"] in seen:
+                continue
+            seen.add(mapped["code"])
+            result.append(mapped)
+            new_rows += 1
+        if len(items) < _SECTOR_FUND_PAGE_SIZE:
+            break  # 末页(不足一页 = 全集拉满)
+        if new_rows == 0:
+            break  # 全是重复行 = 已到全集尾部
+    if not result:
+        return []
+    # 与东财口径对齐: 按涨跌幅降序; 不截断
+    result.sort(key=lambda x: x["change_pct"], reverse=True)
+    return result
 
 
 def fetch_sector_ranking_sina_raw() -> list[dict]:

@@ -251,3 +251,79 @@ class TestGetScriptCategories:
         result = get_script_categories()
         assert "dca" in result["fund"]["scenes"]
         assert "take_profit" in result["fund"]["scenes"]
+
+
+# ============================================================
+# M6(2026-12-01): ai_generate_script 缺失字段显式标「缺失」, 不再喂 0
+# 根因: 冷启动时 nav/change_pct 为 0 → prompt"当前净值: 0" → AI 输出
+# "数据显示为0,数据存在异常"的空转建议(线上截图实证)。
+# ============================================================
+
+
+class TestAiGeneratePromptMissing:
+    """ai_generate_script: 缺失字段语义(prompt 层 fail-closed)。"""
+
+    @staticmethod
+    def _patch_router(monkeypatch, captured):
+        import src.core.llm_router as lr
+
+        class _Resp:
+            content = "ok"
+
+        class _Router:
+            def chat(self, messages=None, **kw):
+                captured["prompt"] = messages[0]["content"]
+                return _Resp()
+        monkeypatch.setattr(lr, "get_llm_router", lambda: _Router())
+
+    def test_missing_nav_marked_not_zero(self, monkeypatch):
+        """nav=None / change_pct=None → prompt 标「缺失(上游未返回)」+ fail-closed 提示。"""
+        from src.analysis.script_library import ai_generate_script
+        captured: dict = {}
+        self._patch_router(monkeypatch, captured)
+
+        out = ai_generate_script(
+            "fund",
+            {"fund_code": "017811", "fund_name": "东方人工智能主题混合C",
+             "current_nav": None, "change_pct": None, "pnl_pct": None},
+        )
+
+        assert out["source"] == "ai"
+        prompt = captured["prompt"]
+        assert "当前净值: 缺失(上游未返回)" in prompt
+        assert "当日涨跌: 缺失(上游未返回)" in prompt
+        assert "数据暂不完整" in prompt
+        assert "不要给出加仓/减仓等具体操作方向" in prompt
+        assert "当前净值: 0" not in prompt
+
+    def test_zero_nav_treated_as_missing(self, monkeypatch):
+        """nav=0(上游 0 填充残留) → 同样按缺失处理;基金净值不可能为 0。"""
+        from src.analysis.script_library import ai_generate_script
+        captured: dict = {}
+        self._patch_router(monkeypatch, captured)
+
+        ai_generate_script(
+            "fund",
+            {"fund_code": "017811", "current_nav": 0, "change_pct": 0},
+        )
+
+        prompt = captured["prompt"]
+        assert "当前净值: 缺失(上游未返回)" in prompt
+
+    def test_real_values_not_marked_missing(self, monkeypatch):
+        """真实净值/涨跌 → 正常数值, 不出现缺失标注与警告。"""
+        from src.analysis.script_library import ai_generate_script
+        captured: dict = {}
+        self._patch_router(monkeypatch, captured)
+
+        ai_generate_script(
+            "fund",
+            {"fund_code": "017811", "current_nav": 2.7439, "change_pct": 1.25,
+             "pnl_pct": 15.1},
+        )
+
+        prompt = captured["prompt"]
+        assert "当前净值: 2.7439" in prompt
+        assert "当日涨跌: 1.25%" in prompt
+        assert "缺失" not in prompt
+        assert "数据暂不完整" not in prompt
