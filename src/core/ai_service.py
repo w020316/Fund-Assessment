@@ -76,6 +76,17 @@ def _get_agnes_api_key() -> str:
     return os.getenv("AGNES_API_KEY", "") or settings.agnes_api_key
 
 
+def _get_zhipu_api_key() -> str:
+    """实时读取智谱 API Key
+
+    2026-12-01 新增:持仓截图识别的跨供应商终极兜底需要独立的智谱凭证。
+    镜像 _get_agnes_api_key 的写法,但 settings(Settings.from_env)没有
+    zhipu_api_key 字段,llm_router._parse_api_keys 也是直接读
+    ZHIPU_API_KEY/ZHIPU_API_KEYS env,故此处仅读 env,保持读取方式一致。
+    """
+    return os.getenv("ZHIPU_API_KEY", "")
+
+
 _TTAPI_BASE_URL = "https://ttapi.io/v1"
 _TINYFISH_BASE_URL = "https://api.tinyfish.io/v1"
 
@@ -644,6 +655,12 @@ _HOLDINGS_VISION_PROMPT = """你是专业的基金/股票持仓截图识别助�
 # 支持的图片 MIME 类型
 _IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
 
+# 智谱 vision 的 max_tokens 上限(2026-12-01 QA 实连复现):glm-4v-flash 合法
+# 区间为 [1,1024],传 2000 必返回 HTTP 400(错误码 1210「max_tokens参数非法」),
+# 导致跨供应商终极兜底在生产上永远失败。Agnes 组保持 2000 不变(大持仓列表
+# 输出需要余量,agnes 端无此限制)。
+_ZHIPU_VISION_MAX_TOKENS = 1024
+
 
 def vision_ocr_available() -> bool:
     """视觉 OCR 是否具备调用条件（只查凭证，不发起请求）。
@@ -652,16 +669,145 @@ def vision_ocr_available() -> bool:
     ``recognize_holdings_from_image`` 在两种情况下都返回空列表，路由统一提示
     "请检查文件格式或截图清晰度"——服务端没配 key 或模型全挂时，用户被告知
     是自己的图有问题，会反复重传。本函数让调用方能给出诚实的失败原因。
+
+    2026-12-01：vision 链路升级为跨供应商兜底(Agnes → 智谱)后,任一供应商
+    配置了 key 即可提供 vision 服务,故判定条件从"仅 Agnes"放宽为
+    "Agnes 或 智谱 任一有 key"。holdings.py 路由的"ocr_not_configured"
+    文案语义不变(两边都没 key 才算未配置)。
     """
-    return bool(_get_agnes_api_key())
+    return bool(_get_agnes_api_key()) or bool(_get_zhipu_api_key())
+
+
+def _vision_chat_once(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 2000,
+) -> list[dict[str, Any]] | None:
+    """单次 vision 调用:发请求 → 解析 content → 清洗持仓列表。
+
+    OpenAI 兼容 /chat/completions,Agnes 与智谱的 v4 端点均适用。
+
+    Args:
+        base_url: 供应商 base_url(如 https://apihub.agnes-ai.com/v1)
+        api_key: Bearer 凭证
+        model: 模型 ID
+        messages: OpenAI 多模态 messages(含 base64 data URI)
+        max_tokens: 输出 token 上限;智谱 glm-4v-flash 需传 1024
+            (API 上限 [1,1024],见 _ZHIPU_VISION_MAX_TOKENS 注释)
+
+    Returns:
+        清洗后的持仓列表(非空);请求失败/解析失败/空结果返回 None,
+        由调用方决定是否继续下一个 (供应商, 模型)。
+    """
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    # 超时 60s:vision 模型处理图片需要较长时间(P1 修复的既有约定)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if not content:
+            logger.warning(f"_vision_chat_once: 模型 {model} 返回空内容")
+            return None
+
+        # 清理可能的 markdown 代码块包裹
+        content = content.strip()
+        if content.startswith("```"):
+            content = content.split("\n", 1)[-1] if "\n" in content else content[3:]
+            if content.endswith("```"):
+                content = content[:-3]
+            content = content.strip()
+
+        result = json.loads(content)
+        holdings = result.get("holdings", [])
+        if not isinstance(holdings, list):
+            return None
+
+        # 字段规范化与清洗
+        cleaned: list[dict[str, Any]] = []
+        for h in holdings:
+            if not isinstance(h, dict):
+                continue
+            code = str(h.get("code", "")).strip()
+            # 清理代码:去掉前缀(SZ/SH)和小数(.0)
+            code = re.sub(r'^(SZ|SH|sz|sh)', '', code)
+            code = re.sub(r'\.\d+$', '', code)
+            name = str(h.get("name", "")).strip()
+            # 清理名称中的多余空格
+            name = re.sub(r'\s+', '', name)
+            if not code and not name:
+                continue
+            try:
+                # 处理 LLM 偶发返回带 % 号的字符串(如 "35.5%",2026-12-01 QA
+                # 直连探测 glm-4v-flash 出现过):先剥 % 与首尾空白再转 float,
+                # 对纯数字(数值或字符串)两家供应商均无副作用
+                weight_val = str(h.get("weight", 0) or 0).strip().rstrip('%').strip()
+                weight = float(weight_val)
+            except (ValueError, TypeError):
+                weight = 0.0
+            try:
+                amount_val = h.get("amount", 0) or 0
+                if isinstance(amount_val, str):
+                    # 处理千分位逗号 "1,234.56" -> "1234.56";同理剥偶发的 % 号
+                    amount_val = amount_val.strip().rstrip('%').strip()
+                    amount_val = amount_val.replace(',', '').replace('，', '')
+                amount = float(amount_val)
+            except (ValueError, TypeError):
+                amount = 0.0
+            cleaned.append({
+                "code": code,
+                "name": name,
+                "weight": round(weight, 3),
+                "amount": round(amount, 2),
+            })
+
+        if not cleaned:
+            logger.warning(f"_vision_chat_once: 模型 {model} 返回空持仓列表")
+            return None
+        return cleaned
+    except requests.exceptions.Timeout:
+        logger.warning(f"_vision_chat_once: 模型 {model} 请求超时(60s)")
+        return None
+    except json.JSONDecodeError as e:
+        logger.warning(f"_vision_chat_once: 模型 {model} 返回非JSON: {e}")
+        return None
+    except requests.exceptions.HTTPError as e:
+        logger.warning(f"_vision_chat_once: 模型 {model} HTTP错误: {e}")
+        return None
+    except Exception as e:
+        logger.warning(f"_vision_chat_once: 模型 {model} 异常: {e}")
+        return None
 
 
 def recognize_holdings_from_image(image_bytes: bytes, mime_type: str = "image/png") -> list[dict[str, Any]]:
-    """通过 agnes-3.0-flash 多模态识别持仓截图
+    """通过多模态 vision 模型识别持仓截图(跨供应商兜底链)
 
-    直接调用 Agnes OpenAI 兼容接口(绕过 llm_router):
+    直接调用 OpenAI 兼容接口(绕过 llm_router):
     - llm_router 的 _llm_cache 以 messages 为 key,多模态 content 含 base64 不可哈希
     - vision 调用低频且需实时结果,缓存价值低
+
+    兜底链(2026-12-01 普查实测,受控持仓小图实连):
+    1. agnes-3.0-flash          主模型(实测 vision 识别正确)
+    2. agnes-2.5-flash          同平台兜底1(实测 HTTP 200 识别正确;
+       此前 D5 因"文本判题差、慢"排除出 tier 链,但作为仅在主模型挂掉时
+       启用的兜底可接受)
+    3. glm-4v-flash(智谱)      跨供应商终极兜底(免费 vision,实测 200 识别
+       正确)——设计意图:Agnes 平台整体故障(欠费/下架/网络)时智谱接住。
+       普查排除项:agnes-2.5-pro/-alpha/-theta 均 403 insufficient_user_quota
+       (免费额度不含 pro 系);agnes-sys1-1.0 需独立端点(400)不可用;
+       智谱 glm-4.5v / glm-4v-plus 429 余额不足;TTAPI gpt-4o 404 下架。
 
     Args:
         image_bytes: 图片二进制数据
@@ -671,11 +817,6 @@ def recognize_holdings_from_image(image_bytes: bytes, mime_type: str = "image/pn
         [{"code": "161725", "name": "招商中证白酒", "weight": 35.5}, ...]
         失败返回空列表
     """
-    api_key = _get_agnes_api_key()
-    if not api_key:
-        logger.warning("recognize_holdings_from_image: AGNES_API_KEY 未配置,无法识别")
-        return []
-
     if mime_type not in _IMAGE_MIME_TYPES:
         logger.warning(f"recognize_holdings_from_image: 不支持的图片类型 {mime_type}")
         return []
@@ -692,119 +833,55 @@ def recognize_holdings_from_image(image_bytes: bytes, mime_type: str = "image/pn
         ],
     }]
 
-    base_url = os.getenv("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
-    # P1 修复(2026-08-01):增加备用模型列表,主模型失败时自动降级
-    # Bug 修复(2026-12-01):默认模型改为 agnes-3.0-flash(主)→ agnes-3.0-flash(兜底1)
-    # → agnes-3.0-flash(末位兜底),去重后实际单模型链。所有 env 解析出的 ID 走
-    # D11 纠正表,线上残留的 agnes-2.0-flash 等已下架 ID 会被自动纠正。
-    # 注:兜底不用 agnes-3.0-pro(2026-12-01 实测 HTTP 403 insufficient_user_quota,
-    # 免费额度不含 pro 系列),也不用 agnes-2.5-flash(D5:慢且判题差)。
-    # 保留多模型循环结构:将来账号升级或平台新增免费 vision 模型时,
-    # 只需改 AGNES_VISION_MODEL_FALLBACK env,无需改代码。
-    primary_model = correct_model_id(
-        "agnes", os.getenv("AGNES_VISION_MODEL", "agnes-3.0-flash"), warn=logger.warning
-    )
-    fallback_models = [
-        correct_model_id(
-            "agnes", os.getenv("AGNES_VISION_MODEL_FALLBACK", "agnes-3.0-flash"), warn=logger.warning
-        ),
-        correct_model_id("agnes", "agnes-3.0-flash", warn=logger.warning),  # 末位兜底
-    ]
-    # 去重,确保主模型优先
-    models = [primary_model] + [m for m in fallback_models if m and m != primary_model]
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    # 构建 (供应商, base_url, api_key, model, max_tokens) 尝试链,
+    # key 为空的供应商整组跳过
+    attempts: list[tuple[str, str, str, str, int]] = []
 
-    # P1 修复(2026-08-01):超时从30s增加到60s,vision模型处理图片需要更长时间
-    # 同时支持多模型降级:主模型失败后尝试备用模型
-    for model in models:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.1,
-            "max_tokens": 2000,
-        }
-        try:
-            logger.info(f"recognize_holdings_from_image: 尝试模型 {model}")
-            resp = requests.post(url, headers=headers, json=payload, timeout=60)
-            resp.raise_for_status()
-            data = resp.json()
-            content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-            if not content:
-                logger.warning(f"recognize_holdings_from_image: 模型 {model} 返回空内容")
-                continue
+    # 第一组:Agnes(env 解析出的模型 ID 走 D11 纠正表 correct_model_id)
+    agnes_key = _get_agnes_api_key()
+    if agnes_key:
+        agnes_base_url = os.getenv("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
+        primary_model = correct_model_id(
+            "agnes", os.getenv("AGNES_VISION_MODEL", "agnes-3.0-flash"), warn=logger.warning
+        )
+        # 2026-12-01:兜底默认从 agnes-3.0-flash(与主模型去重后单模型链)改为
+        # agnes-2.5-flash(实测 HTTP 200、vision 识别正确),消除单模型链的单点。
+        # 注:2.5-flash 此前 D5 因"文本判题差、慢"排除出 tier 链,但作为仅在
+        # 主模型挂掉时才启用的兜底可接受;不用 agnes-3.0-pro(2026-12-01 实测
+        # HTTP 403 insufficient_user_quota,免费额度不含 pro 系列)。
+        fallback_model = correct_model_id(
+            "agnes", os.getenv("AGNES_VISION_MODEL_FALLBACK", "agnes-2.5-flash"), warn=logger.warning
+        )
+        # 去重保序,确保主模型优先(沿用现有逻辑)
+        agnes_models = list(dict.fromkeys([primary_model, fallback_model]))
+        for m in agnes_models:
+            attempts.append(("agnes", agnes_base_url, agnes_key, m, 2000))
+    else:
+        logger.warning("recognize_holdings_from_image: AGNES_API_KEY 未配置,跳过 Agnes 组")
 
-            # 清理可能的 markdown 代码块包裹
-            content = content.strip()
-            if content.startswith("```"):
-                content = content.split("\n", 1)[-1] if "\n" in content else content[3:]
-                if content.endswith("```"):
-                    content = content[:-3]
-                content = content.strip()
+    # 第二组:智谱(跨供应商终极兜底,无 D11 纠正表,直接读 env)
+    zhipu_key = _get_zhipu_api_key()
+    if zhipu_key:
+        zhipu_base_url = os.getenv("ZHIPU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")
+        zhipu_model = os.getenv("ZHIPU_VISION_MODEL", "glm-4v-flash")
+        attempts.append(("zhipu", zhipu_base_url, zhipu_key, zhipu_model, _ZHIPU_VISION_MAX_TOKENS))
+    else:
+        logger.info("recognize_holdings_from_image: ZHIPU_API_KEY 未配置,跳过智谱兜底组")
 
-            result = json.loads(content)
-            holdings = result.get("holdings", [])
-            if not isinstance(holdings, list):
-                continue
+    # 顺序遍历:任一 (供应商, 模型) 识别出非空结果立即返回
+    for provider, base_url, key, model, max_tokens in attempts:
+        logger.info(f"recognize_holdings_from_image: 尝试模型 {provider}:{model}")
+        cleaned = _vision_chat_once(base_url, key, model, messages, max_tokens=max_tokens)
+        if cleaned:
+            logger.info(
+                f"recognize_holdings_from_image: 模型 {provider}:{model} 识别到 {len(cleaned)} 条持仓"
+            )
+            return cleaned
+        logger.warning(
+            f"recognize_holdings_from_image: 模型 {provider}:{model} 未识别到持仓,尝试下一个模型"
+        )
 
-            # 字段规范化与清洗
-            cleaned: list[dict[str, Any]] = []
-            for h in holdings:
-                if not isinstance(h, dict):
-                    continue
-                code = str(h.get("code", "")).strip()
-                # 清理代码:去掉前缀(SZ/SH)和小数(.0)
-                code = re.sub(r'^(SZ|SH|sz|sh)', '', code)
-                code = re.sub(r'\.\d+$', '', code)
-                name = str(h.get("name", "")).strip()
-                # 清理名称中的多余空格
-                name = re.sub(r'\s+', '', name)
-                if not code and not name:
-                    continue
-                try:
-                    weight = float(h.get("weight", 0) or 0)
-                except (ValueError, TypeError):
-                    weight = 0.0
-                try:
-                    amount_val = h.get("amount", 0) or 0
-                    # 处理千分位逗号 "1,234.56" -> "1234.56"
-                    if isinstance(amount_val, str):
-                        amount_val = amount_val.replace(',', '').replace('，', '')
-                    amount = float(amount_val)
-                except (ValueError, TypeError):
-                    amount = 0.0
-                cleaned.append({
-                    "code": code,
-                    "name": name,
-                    "weight": round(weight, 3),
-                    "amount": round(amount, 2),
-                })
-
-            if cleaned:
-                logger.info(f"recognize_holdings_from_image: 模型 {model} 识别到 {len(cleaned)} 条持仓")
-                return cleaned
-            else:
-                logger.warning(f"recognize_holdings_from_image: 模型 {model} 返回空持仓列表")
-                # 如果主模型返回空列表(非异常),不再尝试备用模型(避免无意义重试)
-                if model == primary_model:
-                    return []
-        except requests.exceptions.Timeout:
-            logger.warning(f"recognize_holdings_from_image: 模型 {model} 请求超时(60s),尝试备用模型")
-            continue
-        except json.JSONDecodeError as e:
-            logger.warning(f"recognize_holdings_from_image: 模型 {model} 返回非JSON: {e}, 尝试备用模型")
-            continue
-        except requests.exceptions.HTTPError as e:
-            logger.warning(f"recognize_holdings_from_image: 模型 {model} HTTP错误: {e}, 尝试备用模型")
-            continue
-        except Exception as e:
-            logger.warning(f"recognize_holdings_from_image: 模型 {model} 异常: {e}, 尝试备用模型")
-            continue
-
-    logger.error("recognize_holdings_from_image: 所有模型均失败")
+    logger.error("recognize_holdings_from_image: 所有供应商/模型均失败")
     return []
 
 

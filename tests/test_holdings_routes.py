@@ -11,6 +11,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
 
 
@@ -259,9 +260,16 @@ class TestRecognizeHoldingsImage:
     """recognize_holdings_from_image 单元测试(mock agnes vision)"""
 
     def test_no_api_key_returns_empty(self, monkeypatch):
-        """未配置 AGNES_API_KEY 返回空列表"""
+        """未配置任何供应商 key 返回空列表
+
+        2026-12-01:vision 链路升级为 Agnes → 智谱跨供应商兜底后,
+        必须同时清空 ZHIPU_API_KEY,否则本机 .env 残留的智谱 key 会让
+        智谱兜底组被激活,触发真实网络调用(非确定性)。
+        """
         from src.core import ai_service
-        with patch.object(ai_service, "_get_agnes_api_key", return_value=""):
+        monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
+        with patch.object(ai_service, "_get_agnes_api_key", return_value=""), \
+             patch.object(ai_service, "_get_zhipu_api_key", return_value=""):
             result = ai_service.recognize_holdings_from_image(b"fake", "image/png")
         assert result == []
 
@@ -301,6 +309,24 @@ class TestRecognizeHoldingsImage:
             result = ai_service.recognize_holdings_from_image(b"fake-png", "image/png")
         assert result[0]["amount"] == 12000.0
         assert result[0]["weight"] == 0.0
+
+    def test_weight_string_with_percent_sign(self, monkeypatch):
+        """weight/amount 为带 % 的字符串时剥 % 后正确解析(2026-12-01 QA)
+
+        glm-4v-flash 偶发返回 "weight": "35.5%",原实现 float("35.5%")
+        静默变 0.0,会污染占比数据;amount 同理加固。
+        """
+        from src.core import ai_service
+        monkeypatch.setenv("AGNES_API_KEY", "sk-test")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"holdings": [{"code":"161725","name":"招商白酒","weight":"35.5%","amount":"345.28%"}]}'}}]
+        }
+        mock_resp.raise_for_status.return_value = None
+        with patch.object(ai_service.requests, "post", return_value=mock_resp):
+            result = ai_service.recognize_holdings_from_image(b"fake", "image/png")
+        assert result[0]["weight"] == 35.5
+        assert result[0]["amount"] == 345.28
 
     def test_markdown_wrapped_response(self, monkeypatch):
         """模型返回 ```json 包裹的内容时正确解析"""
@@ -359,8 +385,89 @@ class TestRecognizeHoldingsImage:
         mock_resp.raise_for_status.return_value = None
         with patch.object(ai_service.requests, "post", return_value=mock_resp) as mock_post:
             ai_service.recognize_holdings_from_image(b"fake", "image/png")
-        payload = mock_post.call_args.kwargs["json"]
+        # 2026-12-01:升级为跨供应商兜底链后,主模型返回空持仓会继续尝试后续
+        # (供应商, 模型),故必须断言**首跳**(call_args_list[0])而非最后一次调用
+        payload = mock_post.call_args_list[0].kwargs["json"]
         assert payload["model"] == "agnes-3.0-flash"
+
+    def test_fallback_to_zhipu_when_agnes_fails(self, monkeypatch):
+        """跨供应商兜底(2026-12-01):Agnes 全模型失败时智谱 glm-4v-flash 接住
+
+        Agnes 主/兜底模型连续抛连接异常 → 第二次请求应打到
+        open.bigmodel.cn 且 payload model 为 glm-4v-flash,最终返回识别结果。
+        """
+        from src.core import ai_service
+        monkeypatch.setenv("AGNES_API_KEY", "sk-test")
+        monkeypatch.delenv("AGNES_VISION_MODEL", raising=False)
+        monkeypatch.delenv("AGNES_VISION_MODEL_FALLBACK", raising=False)
+        monkeypatch.setenv("ZHIPU_API_KEY", "zhipu-test")
+        monkeypatch.delenv("ZHIPU_VISION_MODEL", raising=False)
+        monkeypatch.delenv("ZHIPU_BASE_URL", raising=False)
+
+        ok_resp = MagicMock()
+        ok_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"holdings": [{"code":"161725","name":"招商白酒","amount":345.28,"weight":35.5}]}'}}]
+        }
+        ok_resp.raise_for_status.return_value = None
+
+        def fake_post(url, **kwargs):
+            if "open.bigmodel.cn" in url:
+                return ok_resp
+            # Agnes 端点连续失败(平台整体故障,模拟 3.0/2.5 全挂)
+            raise requests.exceptions.ConnectionError("agnes down")
+
+        with patch.object(ai_service.requests, "post", side_effect=fake_post) as mock_post:
+            result = ai_service.recognize_holdings_from_image(b"fake-png", "image/png")
+
+        # 最终拿到智谱的识别结果
+        assert len(result) == 1
+        assert result[0]["code"] == "161725"
+        assert result[0]["weight"] == 35.5
+        assert result[0]["amount"] == 345.28
+        # 确有打到智谱端点的调用,且 payload model 为 glm-4v-flash
+        zhipu_calls = [c for c in mock_post.call_args_list if "open.bigmodel.cn" in c.args[0]]
+        assert len(zhipu_calls) == 1
+        assert "open.bigmodel.cn" in zhipu_calls[0].args[0]
+        assert zhipu_calls[0].kwargs["json"]["model"] == "glm-4v-flash"
+        # 智谱 glm-4v-flash 的 max_tokens 上限为 [1,1024],传 2000 会 400(错误码 1210)
+        assert zhipu_calls[0].kwargs["json"]["max_tokens"] == 1024
+        # Agnes 的 3.0-flash 与 2.5-flash 两个模型都先被尝试过,且保持 2000 不变
+        agnes_calls = [c for c in mock_post.call_args_list if "open.bigmodel.cn" not in c.args[0]]
+        agnes_models = [c.kwargs["json"]["model"] for c in agnes_calls]
+        assert agnes_models == ["agnes-3.0-flash", "agnes-2.5-flash"]
+        assert all(c.kwargs["json"]["max_tokens"] == 2000 for c in agnes_calls)
+
+    def test_zhipu_group_skipped_when_no_zhipu_key(self, monkeypatch):
+        """ZHIPU_API_KEY 为空时智谱兜底组被整组跳过,不发起 bigmodel.cn 调用"""
+        from src.core import ai_service
+        monkeypatch.setenv("AGNES_API_KEY", "sk-test")
+        monkeypatch.delenv("AGNES_VISION_MODEL", raising=False)
+        monkeypatch.delenv("AGNES_VISION_MODEL_FALLBACK", raising=False)
+        monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"holdings": []}'}}]
+        }
+        mock_resp.raise_for_status.return_value = None
+        with patch.object(ai_service.requests, "post", return_value=mock_resp) as mock_post:
+            ai_service.recognize_holdings_from_image(b"fake", "image/png")
+        for call in mock_post.call_args_list:
+            assert "open.bigmodel.cn" not in call.args[0]
+
+    def test_vision_ocr_available_with_only_zhipu_key(self, monkeypatch):
+        """vision_ocr_available 放宽:仅智谱有 key 时返回 True(2026-12-01)"""
+        from src.core import ai_service
+        with patch.object(ai_service, "_get_agnes_api_key", return_value=""), \
+             patch.object(ai_service, "_get_zhipu_api_key", return_value="zp-test"):
+            assert ai_service.vision_ocr_available() is True
+        # 两边都没 key 才返回 False
+        with patch.object(ai_service, "_get_agnes_api_key", return_value=""), \
+             patch.object(ai_service, "_get_zhipu_api_key", return_value=""):
+            assert ai_service.vision_ocr_available() is False
+        # 仅 Agnes 有 key 仍为 True(原有语义不回退)
+        with patch.object(ai_service, "_get_agnes_api_key", return_value="sk-test"), \
+             patch.object(ai_service, "_get_zhipu_api_key", return_value=""):
+            assert ai_service.vision_ocr_available() is True
 
     def test_deprecated_env_model_corrected_via_d11_table(self, monkeypatch):
         """残留旧 env AGNES_VISION_MODEL=agnes-2.0-flash 时被 D11 纠正表纠正为 agnes-3.0-flash
@@ -378,7 +485,8 @@ class TestRecognizeHoldingsImage:
         mock_resp.raise_for_status.return_value = None
         with patch.object(ai_service.requests, "post", return_value=mock_resp) as mock_post:
             ai_service.recognize_holdings_from_image(b"fake", "image/png")
-        payload = mock_post.call_args.kwargs["json"]
+        # 同上:断言首跳而非最后一次调用(兜底链会继续尝试后续供应商)
+        payload = mock_post.call_args_list[0].kwargs["json"]
         assert payload["model"] == "agnes-3.0-flash"
 
 
