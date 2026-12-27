@@ -1708,6 +1708,12 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
           </div>
         </div>
 
+        <!-- Q-14(2026-12-27): 复盘多接口并发加载的分阶段进度（盘面/情绪/首板/日志/研判） -->
+        <div id="reviewProgress" role="status" aria-live="polite"
+             style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;
+                    border:1px solid var(--border);background:rgba(148,163,184,0.06);
+                    font-size:12px;color:var(--text-secondary);line-height:1.6;"></div>
+
         <!-- P0(2026-11-30): 后端 20s 聚合 deadline 提前返回时, 这里提示"仍在聚合"。
              自动重试有次数上限(_PARTIAL_RETRY_MAX = 3, 见 ReviewDesk._renderPartialHint),
              额度用尽后改为提示手动刷新, 避免 partial 持续时循环打上游。 -->
@@ -4176,16 +4182,74 @@ const ReviewDesk = {
   _skills: null,
   _lastGate: null,
   _loading: false,
+  _progressTimer: null,
+  _progressHideTimer: null,
+
+  /** Q-14：并发加载时逐段展示 5 个复盘分项的完成状态与耗时（不增加总请求耗时）。 */
+  _renderReviewProgress(stages, startedAt) {
+    const el = document.getElementById('reviewProgress');
+    if (!el) return;
+    const done = stages.filter(s => s.status === 'done' || s.status === 'error').length;
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const icon = { wait: '○', loading: '◌', done: '✓', error: '✕' };
+    const color = {
+      wait: 'var(--text-muted)', loading: 'var(--color-warning)',
+      done: 'var(--color-down)', error: 'var(--color-up)'
+    };
+    el.innerHTML = '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">'
+      + '<span style="font-weight:600;color:var(--text-secondary);">复盘加载中（并行）</span>'
+      + stages.map(s => `<span style="color:${color[s.status]};">${icon[s.status]} ${escapeHtml(s.label)}</span>`).join('')
+      + `<span style="margin-left:auto;color:var(--text-muted);font-variant-numeric:tabular-nums;">${done}/${stages.length} · ${elapsed}s</span>`
+      + '</div>';
+    el.style.display = 'block';
+  },
+
+  _stopReviewProgress(hideDelay = 0) {
+    if (this._progressTimer) { clearInterval(this._progressTimer); this._progressTimer = null; }
+    if (this._progressHideTimer) { clearTimeout(this._progressHideTimer); this._progressHideTimer = null; }
+    const el = document.getElementById('reviewProgress');
+    if (!el) return;
+    if (hideDelay > 0) {
+      this._progressHideTimer = setTimeout(() => {
+        el.style.display = 'none';
+        el.innerHTML = '';
+      }, hideDelay);
+    } else {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }
+  },
 
   async loadAll(force = false) {
     if (this._loading) return;
     this._loading = true;
+    this._stopReviewProgress();
+    const startedAt = Date.now();
+    const stages = [
+      { label: '盘面总览', status: 'wait', run: () => this.loadBoard(force) },
+      { label: '情绪周期', status: 'wait', run: () => this.loadCycle(force) },
+      { label: '首板梯队', status: 'wait', run: () => this.loadFirst(force) },
+      { label: '交易日志', status: 'wait', run: () => this.loadJournal() },
+      { label: '大盘研判', status: 'wait', run: () => loadMarketAssessment() },
+    ];
+    this._renderReviewProgress(stages, startedAt);
+    this._progressTimer = setInterval(() => this._renderReviewProgress(stages, startedAt), 200);
     try {
-      await Promise.all([this.loadBoard(force), this.loadCycle(force), this.loadFirst(force), this.loadJournal(), loadMarketAssessment()]);
-    } catch (e) {
-      console.error('ReviewDesk.loadAll', e);
+      await Promise.all(stages.map(async (s) => {
+        s.status = 'loading';
+        this._renderReviewProgress(stages, startedAt);
+        try {
+          await s.run();
+          s.status = 'done';
+        } catch (e) {
+          s.status = 'error';
+          console.error('ReviewDesk.' + s.label, e);
+        }
+        this._renderReviewProgress(stages, startedAt);
+      }));
     } finally {
       this._loading = false;
+      this._stopReviewProgress(1200);
     }
   },
 
@@ -10508,9 +10572,19 @@ function _renderCapabilityOverview(data) {
       + `${escapeHtml(keyLabels[k])} · ${on ? '已配置' : '未配置'}</span>`;
   }).join(' ');
   const providers = Array.isArray(data.ai_providers) ? data.ai_providers : [];
-  const providerLine = providers.length
-    ? `可用 Provider：${escapeHtml(providers.join('、'))}`
-    : '当前没有任何可用 LLM Provider（AI 分析不可用）';
+  const verified = Array.isArray(data.ai_verified_providers) ? data.ai_verified_providers : [];
+  const aiBasis = data.ai_availability_basis || 'config_and_circuit';
+  // Q-26：未实探时只说"已配置"，不把配置态说成"可用 Provider"
+  let providerLine;
+  if (aiBasis === 'probe') {
+    providerLine = verified.length
+      ? `已实探可用 Provider：${escapeHtml(verified.join('、'))}`
+      : '实探未通过（当前没有已验证可用的 Provider）';
+  } else {
+    providerLine = providers.length
+      ? `已配置 Provider（尚未实探，连通性未验证）：${escapeHtml(providers.join('、'))}`
+      : '当前没有任何已配置 LLM Provider（AI 分析不可用）';
+  }
   const ds = data.data_sources || {};
   const dsStatus = ds.status === 'ok' ? '正常' : ds.status === 'partial' ? '部分不可用' : ds.status === 'unavailable' ? '全部不可用' : '未知';
   const rt = data.runtime_sources || {};
@@ -10521,7 +10595,11 @@ function _renderCapabilityOverview(data) {
     ['核心数据源（东财/腾讯）', escapeHtml(dsStatus)],
     ['运行期断源', down.length ? `<span style="color:var(--color-warning);">${escapeHtml(down.join('、'))}</span>` : '无'],
     ['运行期降级', degradedSrc.length ? escapeHtml(degradedSrc.join('、')) : '无'],
-    ['AI 分析', `${data.ai_ready ? '<span style="color:var(--color-down);">可用</span>' : '<span style="color:var(--color-warning);">不可用</span>'} · ${providerLine}`],
+    ['AI 分析', `${data.ai_ready
+      ? (aiBasis === 'probe' && verified.length
+        ? '<span style="color:var(--color-down);">已实探可用</span>'
+        : '<span style="color:var(--color-warning);">已配置 / 待实探</span>')
+      : '<span style="color:var(--color-warning);">不可用</span>'} · ${providerLine}`],
     ['只读体验令牌（READONLY_TOKENS）', data.readonly_enabled
       ? '已启用：访客可用只读令牌查看，写操作仍被拒绝'
       : '未启用（部署平台设置 READONLY_TOKENS 后，可分发只读体验令牌）'],

@@ -541,6 +541,19 @@ async def health_check():
         logger.warning(f"health: llm router probe failed: {exc}")
         _providers = {}
     available_providers = [name for name, info in _providers.items() if info.get("available")]
+    # 2026-12-27 Q-26：区分「已配置（未实探）」与「实探通过」，避免在 Provider
+    # 上游密钥/服务失效时健康页仍把配置态说成"可用 Provider"。
+    _probe_times = [
+        info["last_probe"]["at"]
+        for info in _providers.values()
+        if isinstance(info.get("last_probe"), dict) and info["last_probe"].get("at")
+    ]
+    ai_availability_basis = "probe" if _probe_times else "config_and_circuit"
+    ai_last_probe_at = max(_probe_times) if _probe_times else None
+    ai_verified_providers = [
+        name for name, info in _providers.items()
+        if isinstance(info.get("last_probe"), dict) and info["last_probe"].get("ok") is True
+    ]
     has_ai = bool(available_providers) or has_keys
     # 阶段六:把"能不能用"拆成可判定项,状态码仍保持 200(fail-open 探活),
     # 但 degraded=True 让运维/前端一眼看出是"降级运行"而非"完全正常"。
@@ -549,15 +562,15 @@ async def health_check():
         "ai": bool(has_ai),
     }
     # P1(2026-11-30)：真实上游探测 + 运行期断源摘要。
-    # `degraded` 只在两个核心上游**全挂**时才为 True —— 单路挂只体现在
-    # data_sources.status="partial" 里，避免一次抖动就把整站标成降级。
+    # `data_sources.status` 仍区分 ok / partial / unavailable（单路挂为 partial），
+    # 而业务健康 `degraded` 与 `state` 统一：partial 也会标记为 degraded，
+    # 不再出现 `degraded:false` 与 `state:"degraded"` 并存的矛盾。
     data_sources = await asyncio.to_thread(_probe_data_sources)
     runtime_sources = _runtime_sources_summary()
-    # 2026-12-27 P1-05：三态健康口径（up / degraded / down）。
-    # 此前 status 恒为 "ok"、degraded 只在"全挂"时为 True，导致「单路数据源挂了 +
-    # 3 个运行期源 down」时前端仍显示绿色"实时"，与 /api/data/health 的 overall=down 矛盾。
-    # 为兼容既有契约（Render 探活与存量测试钉住 status=ok / degraded 仅全挂为 True），
-    # 新增 state 与 degraded_reasons 字段承载真实状态，不改旧字段语义。
+    # 2026-12-27 P1-05 / Q-11：三态健康口径（up / degraded / down）。
+    # status 恒为 "ok" 仅表示**进程存活**（Render 探活依赖 HTTP 200 + status=ok）；
+    # degraded 统一与 state 对齐：state != "up" 时即为 True，杜绝
+    # `status:"ok", degraded:false, state:"degraded"` 的自相矛盾。
     reasons: list[str] = []
     if not checks["data_source"]:
         reasons.append("行情数据源依赖缺失（akshare/核心模块未就绪）")
@@ -584,8 +597,10 @@ async def health_check():
     else:
         health_state = "up"
     return {
+        # 进程存活探针（liveness）：与业务健康三态 state 分离，避免探活失败误杀实例
         "status": "ok",
-        "degraded": (not all(checks.values())) or data_sources["status"] == "unavailable",
+        "liveness": "ok",
+        "degraded": health_state != "up",
         "state": health_state,
         "degraded_reasons": reasons,
         "checks": checks,
@@ -599,9 +614,13 @@ async def health_check():
         "ai_keys": keys,
         # 2026-12-27 M-05/M-06：是否配置了只读/体验令牌（READONLY_TOKENS）
         "readonly_enabled": _readonly_enabled(),
-        # 路由器视角的真实可用 Provider 列表（空数组表示当前没有任何 LLM 可用），
-        # 前端/运维据此判断"AI 是否真的能用"，而不是只看 key 是否存在。
+        # 路由器视角的**已配置** Provider 列表（空数组表示当前没有任何 LLM 配置）。
+        # 是否"实探可用"看 ai_availability_basis / ai_verified_providers，
+        # 不要把配置态误读成上游连通性已验证。
         "ai_providers": available_providers,
+        "ai_availability_basis": ai_availability_basis,
+        "ai_last_probe_at": ai_last_probe_at,
+        "ai_verified_providers": ai_verified_providers,
         # 监控指标(借鉴 prometheus/client_python 指标设计)
         "metrics": metrics.snapshot(),
         # P0:缓存命中率统计(借鉴 prometheus client_py 的 info 指标)
@@ -630,12 +649,24 @@ async def llm_health_check():
         for info in providers.values()
         if isinstance(info.get("last_probe"), dict) and info["last_probe"].get("at")
     ]
+    basis = "probe" if probe_times else "config_and_circuit"
+    verified_providers = [
+        name for name, info in providers.items()
+        if isinstance(info.get("last_probe"), dict) and info["last_probe"].get("ok") is True
+    ]
     return {
         "status": "ok",
         "total_providers": len(providers),
+        # available_providers 历史含义为"已配置且未熔断"，保留兼容；
+        # 已实探通过者以 verified_available_providers 为准。
         "available_providers": [name for name, info in providers.items() if info["available"]],
+        "verified_available_providers": verified_providers,
         "free_providers": [name for name, info in providers.items() if info["free_tier"]],
-        "availability_basis": "probe" if probe_times else "config_and_circuit",
+        "availability_basis": basis,
+        "availability_note": (
+            "已通过连通性实探" if basis == "probe"
+            else "仅基于配置与熔断状态，尚未实探，不代表上游密钥/服务可用"
+        ),
         "last_probe_at": max(probe_times) if probe_times else None,
         "providers": providers,
         # 难度分层路由矩阵（tier → 有序链 / 预算 / 最近一次决策）

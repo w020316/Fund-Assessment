@@ -136,3 +136,40 @@ class TestAgentPathExemptFromWriteQuota:
         # 写配额仍是完整的 10 次:证明 /api/agent/* 未占用写桶
         write_seq = [_post().status_code for _ in range(12)]
         assert write_seq == [200] * 10 + [429, 429], f"写配额被 LLM 调用侵占,实际 {write_seq}"
+
+
+class TestStandaloneComputeLimitIsolation:
+    def test_heavy_compute_uses_own_limit_not_generic_write_quota(
+        self, isolated_positions, monkeypatch
+    ):
+        """Q-15：独立页重计算端点只受自身更严格限流，不叠加/侵占通用写配额 10/min。"""
+        from web.rate_limiter import WRITE_LIMIT_EXEMPT_PATHS
+
+        for path in (
+            "/api/holdings/upload",
+            "/api/strategy/factor-research",
+            "/api/strategy/optimize-ma-cross",
+            "/api/strategy/compare-ma-cross",
+            "/api/strategy/validate",
+        ):
+            assert path in WRITE_LIMIT_EXEMPT_PATHS
+
+        from web.rate_limiter import limiter
+
+        monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+        monkeypatch.setenv("APP_ENV", "dev")
+        limiter.reset()
+        try:
+            # 用缺少股票代码的请求快速 422（不触发重计算），连续 12 次不应出现
+            # 通用写配额 10/minute 的 WRITE_RATE_LIMITED（逐端点限流是独立口径）
+            standalone = [
+                client.post("/api/strategy/compare-ma-cross", json={"stock_codes": ["600519"]})
+                for _ in range(12)
+            ]
+            assert all(r.status_code != 429 or r.json().get("detail", {}).get("code") != "WRITE_RATE_LIMITED"
+                       for r in standalone), "独立页端点不应被通用写配额拦截"
+            # 通用写配额未被上述调用消耗：仍是完整 10 次
+            write_seq = [_post().status_code for _ in range(12)]
+            assert write_seq == [200] * 10 + [429, 429], f"写配额被独立页端点侵占,实际 {write_seq}"
+        finally:
+            limiter.reset()

@@ -66,6 +66,14 @@ class TestGetSettings:
         # 脱敏后不应包含完整原始值
         assert "abcdefgh12345678" not in settings["tushare"]["token"]
 
+    def test_get_settings_exposes_deploy_version(self, client, monkeypatch):
+        """app.version 是语义版本，部署 commit 由 deploy_version 单独暴露，口径与 /api/health 一致。"""
+        monkeypatch.setenv("RENDER_GIT_COMMIT", "a38b3c4abcdef1234")
+        with patch("web.routes.config._load_yaml", return_value=_MOCK_SETTINGS):
+            resp = client.get("/api/config/settings")
+        assert resp.status_code == 200
+        assert resp.json()["deploy_version"] == "a38b3c4"
+
     def test_get_settings_empty_returns_empty(self, client):
         """配置文件为空时返回空字典"""
         with patch("web.routes.config._load_yaml", return_value={}):

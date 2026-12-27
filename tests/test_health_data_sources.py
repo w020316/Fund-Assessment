@@ -9,7 +9,8 @@
 - `_probe_data_sources()` 并行探测东财（生产会话 push2 stock/get）与腾讯（qt.gtimg.cn），
   各 2s 超时、总守卫 3s、60s TTL 缓存；
 - `/api/health` 增加 `data_sources` 与 `runtime_sources`（运行期断源摘要）；
-- `degraded` 只在"两个核心上游全挂"时为 true（单路抖动不噪音化整站）；
+- `degraded` 与三态 `state` 对齐（Q-11）：`state != "up"` 即为 true，
+  `status` 仍恒 "ok" 仅表示进程存活；
 - `checks` 键仍严格等于 {"data_source","ai"}（有既有契约测试锁定）。
 
 2026-11-30 线上复验补正（本文件重点护栏）：
@@ -86,11 +87,18 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _reset_probe_cache(monkeypatch):
-    """探测结果 60s TTL 是模块级状态，用例间必须清零，否则互相污染。"""
+    """探测结果 60s TTL 与运行期断源记录都是模块级状态，用例间必须清零。
+
+    Q-11 后 degraded 与 state 严格对齐，若其它用例残留 data_health 断源记录，
+    本文件的 `degraded is False` 断言会被跨文件污染，故一并 reset。
+    """
+    from src.core import data_health
     from web import api
+    data_health.reset()
     monkeypatch.setattr(api, "_probe_payload", None)
     monkeypatch.setattr(api, "_probe_at", 0.0)
     yield
+    data_health.reset()
     monkeypatch.setattr(api, "_probe_payload", None)
     monkeypatch.setattr(api, "_probe_at", 0.0)
 
@@ -127,7 +135,8 @@ def test_both_upstreams_ok(monkeypatch, client):
     assert set(body["checks"].keys()) == {"data_source", "ai"}
 
 
-def test_one_upstream_down_is_partial_not_degraded(monkeypatch, client):
+def test_one_upstream_down_is_partial_and_degraded(monkeypatch, client):
+    """单路挂：data_sources.status=partial，state=degraded，degraded 与之对齐（Q-11）。"""
     _ready(monkeypatch)
     _install_upstreams(monkeypatch, True, False)
 
@@ -135,12 +144,13 @@ def test_one_upstream_down_is_partial_not_degraded(monkeypatch, client):
 
     assert body["data_sources"]["status"] == "partial"
     assert body["data_sources"]["sources"]["tencent"]["ok"] is False
-    # 单路挂只在 data_sources 体现，不把整站标成 degraded（避免抖动噪音）
-    assert body["degraded"] is False
+    assert body["state"] == "degraded"
+    assert body["degraded"] is True
+    assert body["status"] == "ok"
 
 
 def test_eastmoney_down_alone_still_partial(monkeypatch, client):
-    """反向单路：只有东财挂时同样是 partial，不噪音化整站。"""
+    """反向单路：只有东财挂时同样是 partial，state/degraded 同步降级。"""
     _ready(monkeypatch)
     _install_upstreams(monkeypatch, False, True)
 
@@ -149,7 +159,8 @@ def test_eastmoney_down_alone_still_partial(monkeypatch, client):
     assert body["data_sources"]["status"] == "partial"
     assert body["data_sources"]["sources"]["eastmoney"]["ok"] is False
     assert body["data_sources"]["sources"]["eastmoney"]["error"] == "ConnectionError"
-    assert body["degraded"] is False
+    assert body["state"] == "degraded"
+    assert body["degraded"] is True
 
 
 def test_both_upstreams_down_marks_degraded(monkeypatch, client):

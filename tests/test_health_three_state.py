@@ -4,11 +4,13 @@
 且 runtime_sources 有 3 个 down；同一时刻 `/api/data/health` 报 overall=down，前端顶栏仍是绿点。
 
 契约：
-- 旧字段语义不变（status 恒 "ok"、degraded 仅核心能力全挂时为 True），存量测试仍绿；
-- 新增 state ∈ {up, degraded, down} 与 degraded_reasons 列表承载真实状态：
+- status / liveness 恒 "ok" 仅表示进程存活（Render 探活依赖）；
+- state ∈ {up, degraded, down} 与 degraded_reasons 承载真实健康状态：
   · 核心数据源依赖缺失 / 数据源全挂 → down
   · 数据源 partial 或运行期有 down/degraded 源 → degraded
   · 其余 → up
+- Q-11(2026-12-27)：degraded 与 state 严格对齐（state != "up" 即 True），
+  杜绝 status="ok" / degraded=false / state="degraded" 三字段自相矛盾。
 """
 from __future__ import annotations
 
@@ -45,13 +47,14 @@ def test_all_up_is_state_up(monkeypatch, client):
         assert body["state"] == "up"
         assert body["degraded_reasons"] == []
         assert body["status"] == "ok"
+        assert body["liveness"] == "ok"
         assert body["degraded"] is False
     finally:
         data_health.reset()
 
 
 def test_partial_source_is_degraded_not_up(monkeypatch, client):
-    """单路数据源挂：旧字段 degraded 仍 False（不噪音化），但 state 必须是 degraded。"""
+    """单路数据源挂：state=degraded，degraded 同步为 True（口径统一），status 仍 ok。"""
     from src.core import data_health
 
     _ready(monkeypatch)
@@ -59,8 +62,10 @@ def test_partial_source_is_degraded_not_up(monkeypatch, client):
     data_health.reset()
     try:
         body = client.get("/api/health").json()
-        assert body["degraded"] is False  # 旧契约保持
         assert body["state"] == "degraded"
+        assert body["degraded"] is True  # Q-11：与 state 严格一致
+        assert body["status"] == "ok"
+        assert body["degraded"] == (body["state"] != "up")
         assert any("核心行情源部分不可用" in r for r in body["degraded_reasons"])
     finally:
         data_health.reset()
@@ -76,6 +81,7 @@ def test_runtime_down_sources_make_state_degraded(monkeypatch, client):
         data_health.record_failure("ddx_em", "boom")
         body = client.get("/api/health").json()
         assert body["state"] == "degraded"
+        assert body["degraded"] is True
         assert any("运行期断源" in r and "ddx_em" in r for r in body["degraded_reasons"])
     finally:
         data_health.reset()
@@ -90,6 +96,7 @@ def test_both_upstreams_down_is_state_down(monkeypatch, client):
     try:
         body = client.get("/api/health").json()
         assert body["state"] == "down"
+        assert body["degraded"] is True
         assert body["status"] == "ok"  # 探活仍 200/ok（Render 依赖）
     finally:
         data_health.reset()

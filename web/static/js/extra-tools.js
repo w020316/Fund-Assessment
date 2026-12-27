@@ -293,12 +293,19 @@
       var chain = Array.isArray(tiers[k]) ? tiers[k] : [];
       return k + '=' + (chain.length ? chain.join('→') : '—');
     }).join(' / ');
-    var basisText = resp.availability_basis === 'probe'
+    var basis = resp.availability_basis === 'probe';
+    var verified = Array.isArray(resp.verified_available_providers) ? resp.verified_available_providers : [];
+    var basisText = resp.availability_note || (basis
       ? ('已于 ' + (resp.last_probe_at || '—') + ' 完成实探')
-      : '仅基于配置与熔断状态（尚未执行实探，点下方按钮验证连通性）';
-    body.innerHTML = '<div style="margin-bottom:6px;">可用 Provider：<b style="color:' + (avail.length ? 'var(--color-down)' : 'var(--color-warning)') + ';">'
-      + esc(avail.length ? avail.join('、') : '无（AI 分析不可用）') + '</b> · 共登记 ' + names.length + ' 个</div>'
-      + '<div style="margin-bottom:6px;color:var(--text-muted);font-size:11px;">判定口径：' + esc(basisText) + '</div>'
+      : '仅基于配置与熔断状态（尚未执行实探，点下方按钮验证连通性）');
+    var headline = basis
+      ? (verified.length ? '已实探可用 Provider：' : '实探未通过（无已验证可用 Provider）：')
+      : '已配置 Provider（未实探，连通性未验证）：';
+    var shown = basis ? verified : avail;
+    var showColor = (basis && verified.length) ? 'var(--color-down)' : 'var(--color-warning)';
+    body.innerHTML = '<div style="margin-bottom:6px;">' + headline + '<b style="color:' + showColor + ';">'
+      + esc(shown.length ? shown.join('、') : (basis ? '无' : '无（AI 分析不可用）')) + '</b> · 共登记 ' + names.length + ' 个</div>'
+      + '<div style="margin-bottom:6px;color:var(--text-muted);font-size:11px;">判定口径：' + esc(basisText) + (basis ? (' · 实探时间 ' + esc(resp.last_probe_at || '—')) : '') + '</div>'
       + '<div style="margin-bottom:6px;color:var(--text-muted);">难度分层路由：' + esc(tierLine) + '</div>'
       + (names.length ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' + names.map(function (n) {
         var p = providers[n] || {};

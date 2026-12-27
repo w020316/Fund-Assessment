@@ -242,6 +242,15 @@ WRITE_LIMIT_EXEMPT_PATHS = frozenset({
     "/api/review/three_question",
     "/api/news/search",
     "/api/skills/dispatch",
+    # Q-15(2026-12-27)：独立工具页/重计算端点已挂**更严格**的逐端点限流，
+    # 若再叠加通用写配额 10/min，两套口径并存会让用户看到 3/min、2/min 与
+    # 10/min 互相干扰（例如连点 3 次 MA 优化就吃掉改持仓的写额度）。
+    # 这里统一为「逐端点限流是唯一口径」，与 /api/agent/* 前缀豁免同理。
+    "/api/holdings/upload",            # 3/minute (视觉 OCR)
+    "/api/strategy/factor-research",   # 3/minute (因子研究实验室)
+    "/api/strategy/optimize-ma-cross", # 3/minute (MA 参数优化)
+    "/api/strategy/compare-ma-cross",  # 2/minute (多标的策略对比)
+    "/api/strategy/validate",          # 20/minute (只读参数校验)
     # /mcp 是 JSON-RPC 只读端点,全部工具仅暴露公开行情数据(S9-02, 2026-11-24):
     # 它已自带 @limiter.limit("60/minute") 指纹分桶,若再叠加写配额会以
     # 匿名共享桶 10/min 生效——一个 Agent 的 tools/call 就能打满全站匿名写配额,

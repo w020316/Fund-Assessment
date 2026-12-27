@@ -1,5 +1,7 @@
 app:
   name: QuantFlow Pro
+  # 语义化应用版本（非部署 commit）；线上部署 commit 由 /api/health.version
+  # 与 GET /api/config/settings.deploy_version 提供，两者口径不同，不必强行相等。
   version: "1.0"
   debug: false
   locale: zh_CN

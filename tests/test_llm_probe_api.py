@@ -295,3 +295,26 @@ class TestProbeByTier:
         assert after["availability_basis"] == "probe"
         assert after["last_probe_at"] is not None
         assert after["providers"]["agnes"]["last_probe"]["ok"] is True
+        assert "agnes" in after["verified_available_providers"]
+        assert "实探" in after["availability_note"]
+
+
+class TestConfiguredVsVerifiedAvailability:
+    """Q-26：配置态 Provider 不得被表述为"已实探可用"。"""
+
+    def test_health_llm_unprobed_reports_config_basis(self, probe_client):
+        client, _ = probe_client
+        body = client.get("/api/health/llm").json()
+        assert body["availability_basis"] == "config_and_circuit"
+        assert body["last_probe_at"] is None
+        assert body["verified_available_providers"] == []
+        assert "尚未实探" in body["availability_note"]
+
+    def test_health_exposes_ai_availability_basis(self, probe_client):
+        client, _ = probe_client
+        body = client.get("/api/health").json()
+        assert body["ai_availability_basis"] == "config_and_circuit"
+        assert body["ai_last_probe_at"] is None
+        assert body["ai_verified_providers"] == []
+        assert body["liveness"] == "ok"
+        assert body["degraded"] == (body["state"] != "up")

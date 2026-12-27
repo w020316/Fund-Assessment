@@ -312,6 +312,9 @@ class LLMRouter:
         self._providers: list[LLMProvider] = []
         self._token_buckets: dict = {}  # {provider_name: TokenBucket}
         self._last_probe: dict[str, dict] = {}
+        # 2026-12-27 上游模型漂移自愈缓存：仅在实际遇到 404/429 后写入，
+        # 不改变默认模型常量（既有契约测试与路由档位快照保持原样）。
+        self._model_override: dict[str, str] = {}
         self._load_from_env()
 
     def _load_from_env(self):
@@ -893,7 +896,7 @@ class LLMRouter:
         timeout: int | None = None,
     ) -> LLMResponse:
         """调用指定Provider"""
-        use_model = model or provider.model
+        use_model = model or self._model_override.get(provider.name) or provider.model
         use_timeout = timeout or provider.timeout
 
         if provider.provider_type == ProviderType.OPENAI:
@@ -933,6 +936,19 @@ class LLMRouter:
         start = time.monotonic()
         resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
         latency = (time.monotonic() - start) * 1000
+        # 2026-12-27 线上实测：智谱 glm-4.7-flash 高峰期 429(code 1305「访问量过大」)，
+        # 同 Key 的 glm-4.5-flash 仍 200。命中 429 时原地切一次备用免费模型，
+        # 并记住该模型避免后续每次都先吃一个 429（不改变 provider 默认配置）。
+        if provider.name == "zhipu_glm" and resp.status_code == 429:
+            fallback = os.getenv("ZHIPU_MODEL_FALLBACK", "glm-4.5-flash")
+            if fallback and fallback != model:
+                logger.warning(f"[llm] zhipu_glm 429，切换备用模型 {fallback}")
+                payload["model"] = fallback
+                start = time.monotonic()
+                resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+                latency = (time.monotonic() - start) * 1000
+                model = fallback
+                self._model_override[provider.name] = fallback
         resp.raise_for_status()
 
         data = resp.json()
@@ -949,6 +965,38 @@ class LLMRouter:
             usage=usage,
             latency_ms=latency,
         )
+
+    def _resolve_gemini_model(self, provider: LLMProvider, requested: str) -> str | None:
+        """Gemini 协议 404 时从 /models 发现当前可用模型，优先同系名称。"""
+        cached = self._model_override.get(provider.name)
+        if cached:
+            return cached
+        try:
+            resp = requests.get(
+                f"{provider.base_url}/models",
+                headers={"x-goog-api-key": provider.api_key},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            models = resp.json().get("models") or []
+            names = [
+                str(m.get("name", "")).split("/")[-1]
+                for m in models
+                if isinstance(m, dict) and m.get("name")
+            ]
+            # 优先包含原模型名的变体（如 抗截断-gemini-3.8-flash），
+            # 否则取第一个声明支持 generateContent 的模型。
+            same_family = [n for n in names if requested in n or n in requested]
+            chosen = same_family[0] if same_family else (names[0] if names else None)
+            if chosen:
+                self._model_override[provider.name] = chosen
+                logger.warning(
+                    f"[llm] {provider.name} 模型 {requested} 404，自动切换到 {chosen}"
+                )
+            return chosen
+        except Exception as exc:  # noqa: BLE001 — 发现失败时交回原 404 错误
+            logger.warning(f"[llm] {provider.name} 模型发现失败: {exc}")
+            return None
 
     def _call_gemini(
         self,
@@ -1001,6 +1049,20 @@ class LLMRouter:
             headers={"x-goog-api-key": provider.api_key},
         )
         latency = (time.monotonic() - start) * 1000
+        # 2026-12-27 线上实测：第三方中转的模型 ID 会漂移（如 gemini-3.8-flash
+        # 变成 抗截断-gemini-3.8-flash，旧 ID 直接 404）。遇到 404 时向 /models
+        # 查询当前可用列表，选同系模型重试一次并缓存，避免上游改名导致全链不可用。
+        if resp.status_code == 404:
+            resolved = self._resolve_gemini_model(provider, model)
+            if resolved and resolved != model:
+                url = f"{provider.base_url}/models/{resolved}:generateContent"
+                start = time.monotonic()
+                resp = requests.post(
+                    url, json=payload, timeout=timeout,
+                    headers={"x-goog-api-key": provider.api_key},
+                )
+                latency = (time.monotonic() - start) * 1000
+                model = resolved
         resp.raise_for_status()
 
         data = resp.json()

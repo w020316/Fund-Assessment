@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -86,6 +87,8 @@ class SettingsResponse(BaseModel):
     # llm_router 的 Provider 链 + 难度分层决定；不带上这个字段，配置页会持续
     # 显示 openai/gpt-4o 而线上实际跑的是 agnes/zhipu_glm。
     ai_runtime: dict[str, Any] | None = None
+    # 部署 commit 短哈希（只读；与 settings.yaml 的语义化 app.version 口径不同）
+    deploy_version: str | None = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -184,10 +187,19 @@ async def get_settings():
     """
     try:
         data = _load_yaml("settings.yaml")
-        return SettingsResponse(settings=_mask_sensitive(data), ai_runtime=_ai_runtime_snapshot())
+        return SettingsResponse(
+            settings=_mask_sensitive(data),
+            ai_runtime=_ai_runtime_snapshot(),
+            deploy_version=_deploy_version(),
+        )
     except Exception as e:
         logger.warning(f"get_settings failed: {e}")
-        return SettingsResponse(settings={}, ai_runtime=_ai_runtime_snapshot())
+        return SettingsResponse(settings={}, ai_runtime=_ai_runtime_snapshot(), deploy_version=_deploy_version())
+
+
+def _deploy_version() -> str:
+    """与 /api/health.version 同源的部署 commit 短哈希。"""
+    return (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "unknown")[:7]
 
 
 def _ai_runtime_snapshot() -> dict[str, Any] | None:

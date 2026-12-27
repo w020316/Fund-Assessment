@@ -146,6 +146,33 @@ def _parallel_fetch(funcs: list[tuple[str, Any]], deadline: float | None = None)
     return results
 
 
+def _probe_em_ulist_fallback(timeout: float = 3.0) -> bool:
+    """东财主探针失败时的备用端点复核（同会话 UA/Referer，判据 f2 真实报价）。"""
+    try:
+        resp = _EM_SESSION.get(
+            "https://push2.eastmoney.com/api/qt/ulist.np/get",
+            params={"fltt": 2, "secids": "1.000001", "fields": "f12,f2"},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            logger.info(f"EastMoney ulist fallback HTTP {resp.status_code}")
+            return False
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        diff = data.get("diff") if isinstance(data, dict) else None
+        rows = diff if isinstance(diff, list) else ([diff] if isinstance(diff, dict) else [])
+        ok = any(
+            isinstance(row, dict) and float(row.get("f2") or 0) > 0
+            for row in rows
+        )
+        if not ok:
+            logger.info("EastMoney ulist fallback empty/invalid data")
+        return ok
+    except Exception as e:  # noqa: BLE001 — 探针绝不抛异常
+        logger.info(f"EastMoney ulist fallback failed: {type(e).__name__}: {e}")
+        return False
+
+
 def _check_em_available() -> bool:
     """检查 EastMoney push2 API 是否可用
 
@@ -175,16 +202,21 @@ def _check_em_available() -> bool:
                 params={"secid": "1.000001", "fields": "f12,f43"},
                 timeout=3,
             )
+            em_ok = False
             if resp.status_code == 200:
                 try:
                     data = resp.json()
-                    _EM_AVAILABLE = bool(data.get("data"))
+                    em_ok = bool(data.get("data"))
                 except Exception as e:
-                    _EM_AVAILABLE = False
                     logger.info(f"EastMoney push2 probe bad json: {type(e).__name__}: {e}")
             else:
-                _EM_AVAILABLE = False
                 logger.info(f"EastMoney push2 probe HTTP {resp.status_code}")
+            # 2026-12-27 线上实测：Render 出口访问 /api/qt/stock/get 返回 HTTP 502，
+            # 但同会话 /api/qt/ulist.np/get 仍 200 且返回真实指数价(f2)。
+            # 主探针失败时用备用端点复核，避免把仍可用的东财一票否决 60s。
+            if not em_ok:
+                em_ok = _probe_em_ulist_fallback(timeout=3)
+            _EM_AVAILABLE = em_ok
         except Exception as e:
             _EM_AVAILABLE = False
             logger.info(f"EastMoney push2 probe failed: {type(e).__name__}: {e}")
@@ -220,22 +252,32 @@ def probe_eastmoney_available(timeout: float = 2.0) -> dict:
             timeout=timeout,
         )
         latency = _elapsed()
+        err: str | None = None
+        ok = False
         if resp.status_code != 200:
             logger.info(f"EastMoney push2 health probe HTTP {resp.status_code}")
-            return {"ok": False, "latency_ms": latency, "error": f"HTTP {resp.status_code}"}
-        try:
-            body = resp.json()
-        except Exception as e:  # noqa: BLE001 — 探测绝不抛异常给调用方
-            logger.info(f"EastMoney push2 health probe bad json: {type(e).__name__}: {e}")
-            return {"ok": False, "latency_ms": latency, "error": f"bad json: {type(e).__name__}"}
-        # json 可能是 list/None/标量，判据与生产一致：data 为真才算可用
-        data = body.get("data") if isinstance(body, dict) else None
-        if not data:
-            logger.info("EastMoney push2 health probe empty data")
-            return {"ok": False, "latency_ms": latency, "error": "empty data"}
+            err = f"HTTP {resp.status_code}"
+        else:
+            try:
+                body = resp.json()
+                # json 可能是 list/None/标量，判据与生产一致：data 为真才算可用
+                data = body.get("data") if isinstance(body, dict) else None
+                ok = bool(data)
+                if not ok:
+                    err = "empty data"
+            except Exception as e:  # noqa: BLE001 — 探测绝不抛异常给调用方
+                logger.info(f"EastMoney push2 health probe bad json: {type(e).__name__}: {e}")
+                err = f"bad json: {type(e).__name__}"
+        if not ok:
+            # 2026-12-27：主端点 HTTP 502 时复核同会话备用端点，避免误报断源
+            if _probe_em_ulist_fallback(timeout=timeout):
+                return {"ok": True, "latency_ms": _elapsed(), "error": None}
+            return {"ok": False, "latency_ms": _elapsed(), "error": err or "fallback failed"}
         return {"ok": True, "latency_ms": latency, "error": None}
     except Exception as e:  # noqa: BLE001 — 网络/超时/代理异常一律降级为探针失败
         logger.info(f"EastMoney push2 health probe failed: {type(e).__name__}: {e}")
+        if _probe_em_ulist_fallback(timeout=timeout):
+            return {"ok": True, "latency_ms": _elapsed(), "error": None}
         return {"ok": False, "latency_ms": _elapsed(), "error": type(e).__name__}
 
 
