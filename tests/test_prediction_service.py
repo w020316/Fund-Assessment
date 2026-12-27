@@ -271,19 +271,21 @@ def test_generate_recommendations_quote_missing_dropped(env, monkeypatch) -> Non
 # ===== 每日验证(R6.1) =====
 
 
-def _seed_targets(store: PredictionStore, target_date: str) -> tuple[int, int]:
-    """按修复后口径 seed: trade_date=上一交易日(周五 2026-11-06), target_date=验证日今日。
+def _seed_targets(
+    store: PredictionStore, target_date: str, trade_date: str = "2026-11-06"
+) -> tuple[int, int]:
+    """按修复后口径 seed: trade_date=上一交易日(默认周五 2026-11-06), target_date=验证日今日。
 
     周末边界: 周五 15:40 生成的预测 target_date=next_trading_date(周五)=周一,
     周一 15:40 verify_daily 的验证目标恰为今日(周一)。
     """
     p = store.upsert_prediction(
-        trade_date="2026-11-06", target_date=target_date, benchmark="HS300",
+        trade_date=trade_date, target_date=target_date, benchmark="HS300",
         direction="up", confidence=70.0, rule_direction="up", rule_confidence=70.0,
         rule_reasons=[], llm_direction=None, llm_confidence=None, llm_reason="",
         conflict_flag=0,
     )
-    n = store.replace_recommendations("2026-11-06", target_date, [
+    n = store.replace_recommendations(trade_date, target_date, [
         {"symbol": "512480", "name": "半导体ETF", "kind": "stock", "direction": "up",
          "confidence": 70, "reason": "r", "source_signal": "sector_momentum:半导体|change_pct=+2.40"},
     ])
@@ -316,25 +318,27 @@ def test_verify_daily_hit(env, monkeypatch) -> None:
 
 def test_verify_daily_data_missing_first_run_skips(env, monkeypatch) -> None:
     """15:40 首跑取不到数据 → 不写占位, 等 16:30。"""
-    env.set_trading_day(_cst(2026, 11, 9))
-    _seed_targets(env.store, "2026-11-09")
+    trade_day, target_day = trading_days_ago(1), trading_days_ago(0)
+    env.set_trading_day(cst_on(target_day, 15, 40))
+    _seed_targets(env.store, target_day, trade_date=trade_day)
     _patch_market(monkeypatch, index_error=RuntimeError("取不到"))
-    out = svc.verify_daily(now=_cst(2026, 11, 9, 15, 40))
+    out = svc.verify_daily(now=cst_on(target_day, 15, 40))
     assert out["verified"] == 0 and out["missing"] == 0
     assert env.store.list_verifications(days=30) == []
 
 
 def test_verify_daily_missing_placeholder_after_final(env, monkeypatch) -> None:
     """16:30 重试仍取不到 → 写 missing=1 占位(R6.1 拍板口径)。"""
-    env.set_trading_day(_cst(2026, 11, 9))
-    _seed_targets(env.store, "2026-11-09")
+    trade_day, target_day = trading_days_ago(1), trading_days_ago(0)
+    env.set_trading_day(cst_on(target_day, 16, 30))
+    _seed_targets(env.store, target_day, trade_date=trade_day)
     _patch_market(monkeypatch, index_error=RuntimeError("仍取不到"))
-    out = svc.verify_daily(now=_cst(2026, 11, 9, 16, 30))
+    out = svc.verify_daily(now=cst_on(target_day, 16, 30))
     assert out["missing"] == 2 and out["verified"] == 0
     rows = env.store.list_verifications(days=30)
     assert len(rows) == 2 and all(r["missing"] == 1 for r in rows)
     # 统计口径: missing 行被排除
-    assert env.store.list_verifications_between("2000-01-01", "2100-01-01") == []
+    assert env.store.list_verifications_between(trading_days_ago(30), target_day) == []
 
 
 def test_verify_daily_non_trading_day(env) -> None:

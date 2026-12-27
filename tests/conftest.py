@@ -295,7 +295,8 @@ def cst_on(date_str: str, hh: int = 15, mm: int = 40) -> _dt.datetime:
 _DATE_LITERAL_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 # 只有带 days= 的调用才是"按真实时钟滑动"的查询; 带显式 trade_date 的不算。
 _SLIDING_WINDOW_RE = re.compile(
-    r"list_(?:predictions|recommendations)\([^)]{0,200}?days\s*=", re.DOTALL
+    r"list_(?:predictions|recommendations|verifications|snapshots)\([^)]{0,200}?days\s*=",
+    re.DOTALL,
 )
 
 
@@ -326,7 +327,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     检查 A(未来日期): 用例源码里出现晚于今天的 YYYY-MM-DD 字面量。
         风险: 用例隐含"今天是某个更早的日期"的假设, 到期后语义会变。
     检查 B(硬编码日期 + 滑动窗口查询): 同一用例里既有 days= 形式的
-        list_predictions/list_recommendations 查询, 又有硬编码日期。
+        list_predictions/list_recommendations/list_verifications/list_snapshots 查询, 又有硬编码日期。
         风险: 查询基准是 date('now'), 硬编码日期会随时间滑出窗口 → 日期炸弹。
     """
     today = _dt.date.today()

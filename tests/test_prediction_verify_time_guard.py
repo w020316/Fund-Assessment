@@ -23,6 +23,7 @@ if _PROJECT_ROOT not in sys.path:
 from src.core import data_source_v2 as ds2  # noqa: E402
 from src.core import prediction_service as svc  # noqa: E402
 from src.core.prediction_store import PredictionStore  # noqa: E402
+from tests.conftest import cst_on, trading_days_ago  # noqa: E402
 
 _CST = _dt.timezone(_dt.timedelta(hours=8))
 _DAY = (2026, 11, 9)
@@ -72,11 +73,12 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_verify_too_early_skips_without_touching_db(env) -> None:
     """14:59 → too_early, 且 verification 表零新增(核心断言)。"""
-    env.set_trading_day(_cst(15))
+    today = trading_days_ago(0)
+    env.set_trading_day(cst_on(today, 15, 0))
     env.set_market()
-    env.seed_predictions("2026-11-09", n=2)
+    env.seed_predictions(today, n=2)
 
-    out = svc.verify_daily(now=_cst(14, 59))
+    out = svc.verify_daily(now=cst_on(today, 14, 59))
 
     assert out["skipped"] is True
     assert out["reason"] == "too_early"
@@ -87,11 +89,12 @@ def test_verify_too_early_skips_without_touching_db(env) -> None:
 
 def test_verify_at_earliest_boundary_proceeds(env) -> None:
     """恰好 15:00 → 正常进入验证流程(边界含等号)。"""
-    env.set_trading_day(_cst(15))
+    today = trading_days_ago(0)
+    env.set_trading_day(cst_on(today, 15, 0))
     env.set_market(change_pct=0.8)
-    env.seed_predictions("2026-11-09", n=2)
+    env.seed_predictions(today, n=2)
 
-    out = svc.verify_daily(now=_cst(15, 0))
+    out = svc.verify_daily(now=cst_on(today, 15, 0))
 
     assert out["skipped"] is False
     assert out.get("reason") != "too_early"
@@ -103,11 +106,12 @@ def test_verify_at_earliest_boundary_proceeds(env) -> None:
 
 def test_verify_at_scheduled_time_proceeds(env) -> None:
     """15:40 正式跑 → 正常进入, 不受时点守卫影响。"""
-    env.set_trading_day(_cst(15))
+    today = trading_days_ago(0)
+    env.set_trading_day(cst_on(today, 15, 0))
     env.set_market(change_pct=0.8)
-    env.seed_predictions("2026-11-09", n=2)
+    env.seed_predictions(today, n=2)
 
-    out = svc.verify_daily(now=_cst(15, 40))
+    out = svc.verify_daily(now=cst_on(today, 15, 40))
 
     assert out["skipped"] is False
     assert out["verified"] == 2
@@ -116,15 +120,16 @@ def test_verify_at_scheduled_time_proceeds(env) -> None:
 
 def test_retry_after_final_still_works(env, monkeypatch: pytest.MonkeyPatch) -> None:
     """16:30 重试路径(_is_verify_final)不受时点守卫影响, 仍写 missing 占位。"""
-    env.set_trading_day(_cst(15))
+    today = trading_days_ago(0)
+    env.set_trading_day(cst_on(today, 15, 0))
 
     def _boom():
         raise RuntimeError("行情取不到(模拟)")
 
     monkeypatch.setattr(ds2, "get_index_realtime", _boom)
-    env.seed_predictions("2026-11-09", n=1)
+    env.seed_predictions(today, n=1)
 
-    out = svc.verify_daily(now=_cst(16, 30))
+    out = svc.verify_daily(now=cst_on(today, 16, 30))
 
     assert out["skipped"] is False
     assert out["missing"] == 1 and out["verified"] == 0
