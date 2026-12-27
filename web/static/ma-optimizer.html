@@ -93,7 +93,7 @@
         </div>
         <p class="muted">向量化快路径支撑高密度网格：每组窗口最多 60 个取值，有效组合总数上限 2000；短窗口必须小于长窗口。超限返回 422。</p>
       </details>
-      <label class="auth" for="adminToken">管理令牌（可选）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
+      <label class="auth" for="adminToken">管理令牌（运行必填，留空则尝试读取主站已保存令牌）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
       <div class="actions"><button id="runOptimizer" class="primary" type="submit">运行参数优化</button></div>
       <p id="status" role="status" aria-live="polite">输入股票代码后运行；首次服务启动拉取 K 线可能较慢。</p>
     </section>
@@ -120,7 +120,7 @@
   </section>
   <footer>方法对照「量化对轰」科普视频链路（数据 → 指标 → 信号 → 回测 → 参数优化）。仅参考方法，不采信视频中任何收益数字；结果不构成投资建议。</footer>
 </main>
-<script src="/static/js/ma-optimizer.js"></script>
+<script src="/static/js/ma-optimizer.js?v=20261227a"></script>
   <script src="/static/js/standalone-nav.js?v=20261227a"></script>
 </body>
 </html>

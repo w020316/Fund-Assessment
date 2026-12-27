@@ -532,7 +532,8 @@ class TestDetailAndSentiment:
         market.cache.clear()
         monkeypatch.setattr(market.ds2, "get_northbound_flow_realtime", lambda: {})
         body = client.get("/api/market/northbound").json()
-        assert body["data"]["total_net_inflow"] == 0.0
+        assert body["data"]["total_net_inflow"] is None
+        assert body["data"]["sh_sz_split_available"] is False
         # 净流入是监管停更,不能只说"稍后重试";必须带上停更原因供前端展示
         assert body["_meta"]["degraded"] is True
         assert "停止日度披露" in body["_meta"]["unavailable_reason"]
@@ -541,7 +542,8 @@ class TestDetailAndSentiment:
         monkeypatch.setattr(market.ds2, "get_northbound_flow_realtime", _raise)
         resp = client.get("/api/market/northbound")
         assert resp.status_code == 200
-        assert resp.json()["data"]["total_net_inflow"] == 0.0
+        assert resp.json()["data"]["total_net_inflow"] is None
+        assert resp.json()["data"]["sh_sz_split_available"] is False
 
     def test_sentiment_and_wide_stats(self, client, monkeypatch):
         monkeypatch.setattr(market.ds2, "get_market_sentiment", lambda: {"score": 60})

@@ -269,6 +269,20 @@ def test_detail_exception_path_is_degraded(client):
         body = client.get("/api/market/stock_detail", params={"code": "600519"}).json()
     assert body["_meta"]["degraded"] is True
     assert body["_meta"]["completeness"] == 0.0
+    assert body["_meta"]["unavailable_reason"]
+
+
+def test_invalid_code_rejected_with_422(client):
+    for path, params in (
+        ("/api/market/stock_detail", {"code": "../../etc/passwd"}),
+        ("/api/market/stock_detail", {"code": ""}),
+        ("/api/market/stock_kline_summary", {"code": "abc"}),
+        ("/api/market/fund_realtime", {"codes": "110011,bad"}),
+        ("/api/market/fund_realtime", {"codes": ""}),
+    ):
+        resp = client.get(path, params=params)
+        assert resp.status_code == 422, f"{path} {params} 应返回 422, 实际 {resp.status_code}"
+        assert resp.json()["detail"]["code"] == "INVALID_STOCK_CODE"
 
 
 # ===== 5. 区间摘要异步补拉端点 =====

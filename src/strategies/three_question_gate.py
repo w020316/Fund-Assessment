@@ -13,12 +13,28 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
 from src.analysis.market_review import fetch_limit_pool
 from src.core import data_source_v2 as ds2
+
+
+def _is_trading_day(now: datetime | None = None) -> bool:
+    """判定是否为 A 股交易日（排除周末；法定节假日由上游空数据兜底）。"""
+    cur = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+    return cur.weekday() < 5
+
+
+def _limit_up_threshold(stock_code: str) -> float:
+    """近似涨停阈值（%）：创业板/科创板 20%，北交所 30%，主板 10%。"""
+    if stock_code.startswith(("300", "301", "688", "689")):
+        return 19.5
+    if stock_code.startswith(("8", "4", "92")):
+        return 29.5
+    return 9.5
 
 
 @dataclass
@@ -40,6 +56,8 @@ class GateResult:
     missing: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     mode: str = "manual"
+    data_date: str = ""
+    non_trading_day: bool = False
     checked_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     risk_note: str = "本工具仅做交易模式校验,不构成投资建议;实盘请自行控制仓位与止损。"
 
@@ -181,12 +199,14 @@ class ThreeQuestionGate:
             mode=mode,
         )
 
-    def auto_check(self, stock_code: str, *, sector: str = "") -> GateResult:
+    def auto_check(self, stock_code: str, *, sector: str = "", now: datetime | None = None) -> GateResult:
         """自动取数校验
 
-        - 断板/竞价:最近两根已完成日 K + 实时行情的开盘价
+        - 断板/竞价:最近两根已完成日 K + 实时行情的开盘价（仅交易日 09:25 后视为今日竞价）
         - 身份:当日涨停池中的同行业涨停家数,以及个股在行业内的连板/封单排名
         """
+        cur_now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+        trading_day = _is_trading_day(cur_now)
         quote: dict = {}
         klines: list[dict] = []
         pool: list[dict] = []
@@ -200,21 +220,33 @@ class ThreeQuestionGate:
         except Exception as e:
             logger.warning(f"three_question kline failed: {e}")
         try:
-            pool = fetch_limit_pool(date.today().strftime("%Y%m%d"))
+            pool = fetch_limit_pool(cur_now.strftime("%Y%m%d"))
         except Exception as e:
             logger.warning(f"three_question limit pool failed: {e}")
 
         stock_name = str(quote.get("name", "")) or stock_code
 
         # 只保留已完成交易日(若最后一根是今日盘中 K,则剔除)
-        today_str = date.today().strftime("%Y-%m-%d")
+        today_str = cur_now.strftime("%Y-%m-%d")
         completed = [k for k in klines if str(k.get("date", ""))[:10] < today_str]
         completed.sort(key=lambda k: str(k.get("date", "")))
         prev_close = float(completed[-2].get("close", 0)) if len(completed) >= 2 else None
         break_close = float(completed[-1].get("close", 0)) if completed else None
+        data_date = str(completed[-1].get("date", ""))[:10] if completed else ""
 
-        # 竞价价:盘前 09:25 后 quote.open 即为集合竞价成交价;盘前未产生则为空
-        auction_price = float(quote.get("open", 0) or 0) or None
+        # 检查是否真实存在涨停→断板前提（至少有 3 根已完成 K 线才做判断）
+        has_limit_up_prior: bool | None = None
+        if len(completed) >= 3:
+            c_prev2 = float(completed[-3].get("close", 0) or 0)
+            c_prev = float(completed[-2].get("close", 0) or 0)
+            if c_prev2 > 0 and c_prev > 0:
+                has_limit_up_prior = ((c_prev / c_prev2) - 1) * 100 >= _limit_up_threshold(stock_code)
+
+        # 竞价价:仅交易日 09:25 后且行情非过期时,quote.open 才视为今日集合竞价
+        time_val = cur_now.hour * 100 + cur_now.minute
+        quote_date = str(quote.get("date") or quote.get("update_time") or "")[:10]
+        auction_stale = (not trading_day) or (time_val < 925) or bool(quote_date and quote_date < today_str)
+        auction_price = None if auction_stale else (float(quote.get("open", 0) or 0) or None)
 
         row = next((item for item in pool if item.get("code") == stock_code), None)
         sector_name = sector or (row.get("industry", "") if row else "")
@@ -232,7 +264,7 @@ class ThreeQuestionGate:
         elif row:
             is_leader = False
 
-        return self.check(
+        res = self.check(
             stock_code,
             stock_name=stock_name,
             sector=sector_name,
@@ -244,6 +276,25 @@ class ThreeQuestionGate:
             is_sector_leader=is_leader,
             mode="auto",
         )
+        res.data_date = data_date
+        res.non_trading_day = not trading_day
+        if data_date:
+            res.questions[1].evidence["data_date"] = data_date
+        if has_limit_up_prior is False:
+            q2 = res.questions[1]
+            q2.evidence["has_limit_up_prior"] = False
+            q2.detail += f"（数据截至 {data_date}，前一日未见涨停形态，仅供参考）"
+        if auction_stale:
+            q3 = res.questions[2]
+            q3.evidence["stale"] = True
+            q3.evidence["data_date"] = quote_date or data_date
+            if not trading_day:
+                q3.detail = "今日休市，无集合竞价数据，按不通过处理（上一交易日开盘价不作为今日竞价）"
+            elif time_val < 925:
+                q3.detail = "尚未到集合竞价时段(09:25)，按不通过处理"
+            else:
+                q3.detail = f"行情日期({quote_date})非今日，不作为今日竞价，按不通过处理"
+        return res
 
 
 def check_three_questions(

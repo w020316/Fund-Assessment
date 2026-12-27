@@ -715,9 +715,13 @@
       { name: '指数均值 ≥ 0%', val: avg == null ? null : pctText(avg), pass: avg == null ? null : avg >= 0, hint: '主要指数方向' },
       {
         name: '封板质量较昨日改善',
-        val: (broken == null || yBroken == null) ? null : signed(broken - yBroken, 1) + ' pct',
-        pass: (broken == null || yBroken == null) ? null : broken <= yBroken,
-        hint: '炸板率环比回落'
+        val: (broken == null || yBroken == null)
+          ? null
+          : (Math.abs(broken - yBroken) < 0.05 ? '持平 (0.0 pct)' : signed(broken - yBroken, 1) + ' pct'),
+        pass: (broken == null || yBroken == null || Math.abs(broken - yBroken) < 0.05) ? null : broken < yBroken,
+        hint: (broken != null && yBroken != null && Math.abs(broken - yBroken) < 0.05)
+          ? '与上一快照持平（如休市日），不计入通过'
+          : '炸板率环比回落'
       }
     ];
   }
@@ -762,16 +766,20 @@
     var passed = verdict.passed;
     var available = verdict.available;
 
+    var missCount = checks.filter(function (c) { return c.pass === null && c.val == null; }).length;
+    var neutralCount = checks.filter(function (c) { return c.pass === null && c.val != null; }).length;
+    var subScore = '缺失 ' + missCount + ' 项' + (neutralCount ? (' · 持平 ' + neutralCount) : '');
     el.innerHTML = '<div class="wb-disc-top">'
       + '<div><div class="wb-disc-label">今日开仓纪律（规则引擎）</div>'
       + '<div class="wb-disc-verdict ' + verdict.cls + '">' + esc(verdict.verdict) + '</div></div>'
       + '<div class="wb-disc-score">命中 ' + passed + ' / ' + available
-      + '<br>缺失 ' + (checks.length - available) + ' 项</div>'
+      + '<br>' + subScore + '</div>'
       + '</div>'
       + '<div class="wb-checks" role="list">' + checks.map(function (c) {
-        var stateCls = c.pass === null ? 'is-miss' : (c.pass ? 'is-pass' : 'is-fail');
-        var ico = c.pass === null ? '—' : (c.pass ? '✓' : '!');
-        var stateText = c.pass === null ? '缺失' : (c.pass ? '通过' : '未通过');
+        var isNeutral = c.pass === null && c.val != null;
+        var stateCls = c.pass === null ? (isNeutral ? 'is-neutral' : 'is-miss') : (c.pass ? 'is-pass' : 'is-fail');
+        var ico = c.pass === null ? (isNeutral ? '·' : '—') : (c.pass ? '✓' : '!');
+        var stateText = c.pass === null ? (isNeutral ? '持平' : '缺失') : (c.pass ? '通过' : '未通过');
         var aria = c.name + '：' + stateText + '，当前 ' + (c.val == null ? '无数据' : c.val);
         return '<div class="wb-check ' + stateCls + '" role="listitem" aria-label="' + esc(aria) + '" title="' + esc(c.hint) + '">'
           + '<span class="wb-check-ico" aria-hidden="true">' + ico + '</span>'

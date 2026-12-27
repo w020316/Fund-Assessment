@@ -69,6 +69,8 @@ def test_identity_requires_hot_sector_and_leader():
 
 
 def test_auto_check_uses_injected_data(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
     from src.strategies import three_question_gate as module
 
     pool = [
@@ -82,23 +84,56 @@ def test_auto_check_uses_injected_data(monkeypatch):
         "get_realtime_quote_tencent",
         lambda codes: [{"code": "600519", "name": "贵州茅台", "open": 11.0}],
     )
-    today = __import__("datetime").date.today().strftime("%Y-%m-%d")
+    # 固定工作日 09:30，避免测试结果随运行当天是否周末波动
+    trading_now = datetime(2026, 11, 2, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
     monkeypatch.setattr(
         module.ds2,
         "get_kline_mootdx",
         lambda symbol, period="daily", count=6: [
             {"date": "2026-10-29", "close": 9.5},
             {"date": "2026-10-30", "close": 10.0},
-            {"date": today, "close": 10.8},
+            {"date": "2026-11-02", "close": 10.8},
         ],
     )
-    result = module.ThreeQuestionGate().auto_check("600519")
+    result = module.ThreeQuestionGate().auto_check("600519", now=trading_now)
     assert result.mode == "auto"
+    assert result.non_trading_day is False
+    assert result.data_date == "2026-10-30"
     # 今日 K 线被剔除:断板日 10.0 > 前一日 9.5,竞价 11.0 > 10.0
     assert result.questions[1].passed is True
     assert result.questions[2].passed is True
     assert result.questions[0].passed is True
     assert result.passed is True
+
+
+def test_auto_check_weekend_marks_auction_stale(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.strategies import three_question_gate as module
+
+    monkeypatch.setattr(module, "fetch_limit_pool", lambda date_str: [])
+    monkeypatch.setattr(
+        module.ds2,
+        "get_realtime_quote_tencent",
+        lambda codes: [{"code": "600519", "name": "贵州茅台", "open": 1518.75}],
+    )
+    monkeypatch.setattr(
+        module.ds2,
+        "get_kline_mootdx",
+        lambda symbol, period="daily", count=6: [
+            {"date": "2026-12-23", "close": 1500.0},
+            {"date": "2026-12-24", "close": 1510.0},
+            {"date": "2026-12-25", "close": 1531.49},
+        ],
+    )
+    sunday = datetime(2026, 12, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    result = module.ThreeQuestionGate().auto_check("600519", now=sunday)
+    assert result.non_trading_day is True
+    assert result.data_date == "2026-12-25"
+    assert result.questions[2].passed is False
+    assert result.questions[2].evidence["stale"] is True
+    assert "休市" in result.questions[2].detail
+    assert result.questions[1].evidence["has_limit_up_prior"] is False
 
 
 def test_check_three_questions_manual_wrapper():

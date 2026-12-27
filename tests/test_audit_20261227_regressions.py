@@ -236,3 +236,54 @@ def test_frontend_health_three_state():
     assert "function _applyConnState(data)" in html
     assert "refreshConnState();" in html
     assert ".status-dot.degraded" in html
+
+
+# ─────────────────────────────── P2/P3 audit batch ───────────────────────────────
+
+
+def test_p2_p3_frontend_contracts():
+    html = _read(INDEX)
+    sf_js = _read(ROOT / "web/static/js/strategy-fit.js")
+    wb_js = _read(ROOT / "web/static/js/workbench.js")
+    fr_js = _read(ROOT / "web/static/js/factor-research.js")
+    sc_js = _read(ROOT / "web/static/js/stock-compare.js")
+
+    # Q-08 策略适配校验
+    assert "validateInputs()" in sf_js
+    assert "输入超出允许范围" in sf_js
+    # Q-09 定投极端值提醒
+    assert "假设过于乐观或期限过长" in html
+    # Q-10 清理历史 mock 徽标状态
+    assert "let dataQuality = 'loading'" in html
+    assert "markDataUpdated('mock')" not in html
+    # Q-13 数据体检切页显式隐藏表格
+    switch_tab = _brace_block(html, "function switchDataTab(tab) {")
+    assert "wrap.style.display = isHealth ? 'none' : '';" in switch_tab
+    # Q-16 门禁文案与 config 页定位按钮
+    assert "tokenGateHTML('市场展望')" in html
+    assert "tokenGateHTML('该功能')" not in html
+    assert "定位到令牌输入框" in html
+    # Q-17 纪律门槛 0.0 pct 标持平中性
+    assert "持平 (0.0 pct)" in wb_js
+    # Q-18 错误卡重试不再整页 reload
+    assert "location.reload()" not in _brace_block(html, "async function api(url, options={}) {")
+    # Q-19 出手三问不再预填 600519
+    assert 'id="gateCode" placeholder="请输入 6 位股票代码（如 600519）"' in html
+    assert 'id="gateCode" placeholder="6 位股票代码" maxlength="6" value="600519"' not in html
+    # Q-23 策略分析字段映射
+    assert "r.total_score ?? r.composite_score ?? r.score" in html
+    assert "r.recommendation ?? r.summary ?? r.reason" in html
+    # Q-24 回测超时档位与无交易说明
+    assert "if (url.startsWith('/api/strategy/backtest')) return 60000;" in html
+    assert "data.unavailable_reason" in html
+    # Q-25 新闻检索未配置态提示
+    assert "const unconfigured = meta.configured === false;" in html
+    # C-04 策略参数保存按钮无令牌禁用
+    assert 'id="saveStrategyParamsBtn"' in html
+    # C-07 429 分支读取 retry_after_s
+    friendly = _brace_block(html, "function _friendlyApiError(status, err) {")
+    assert "约 ${wait} 秒后可重试" in friendly
+    assert "retry_after_s" in fr_js and "retry_after_s" in sc_js
+    # F-07 独立工具页明确令牌必填
+    for name in STANDALONE:
+        assert "管理令牌（可选）" not in _read(ROOT / "web/static" / name)

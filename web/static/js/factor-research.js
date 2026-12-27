@@ -223,7 +223,11 @@
       const body = await response.json().catch(() => null);
       if (!response.ok) {
         if (response.status === 401) throw new Error('鉴权失败：请填写管理令牌，或返回工作台检查管理鉴权设置。');
-        if (response.status === 429) throw new Error('计算请求过于频繁，请稍后重试（每分钟最多 3 次）。');
+        if (response.status === 429) {
+          const wait = Number(body?.detail?.retry_after_s) || 0;
+          const waitText = wait > 0 ? `约 ${Math.ceil(wait)} 秒后再试` : '请稍后重试';
+          throw new Error(`计算请求过于频繁，${waitText}（本接口每分钟最多 3 次；全站写操作合计每分钟最多 10 次）。`);
+        }
         let detail = body?.detail;
         if (Array.isArray(detail)) detail = detail.map((item) => `${item.loc?.slice(1).join('.') || '输入'}：${item.msg}`).join('；');
         if (detail && typeof detail === 'object') detail = detail.message;

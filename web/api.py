@@ -625,11 +625,18 @@ async def llm_health_check():
     from src.core.llm_router import get_llm_router, _llm_cache
     router = get_llm_router()
     providers = router.health_check()
+    probe_times = [
+        info["last_probe"]["at"]
+        for info in providers.values()
+        if isinstance(info.get("last_probe"), dict) and info["last_probe"].get("at")
+    ]
     return {
         "status": "ok",
         "total_providers": len(providers),
         "available_providers": [name for name, info in providers.items() if info["available"]],
         "free_providers": [name for name, info in providers.items() if info["free_tier"]],
+        "availability_basis": "probe" if probe_times else "config_and_circuit",
+        "last_probe_at": max(probe_times) if probe_times else None,
         "providers": providers,
         # 难度分层路由矩阵（tier → 有序链 / 预算 / 最近一次决策）
         "routing": router.routing_health(),

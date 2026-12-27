@@ -217,6 +217,7 @@ async def anonymous_read_guard_middleware(request: Request, call_next):
                         "code": "RATE_LIMITED",
                         "message": "请求过于频繁,请稍后重试。",
                         "retryable": True,
+                        "retry_after_s": 60,
                         "limit": f"{_ANON_READ_RPM}/minute",
                     },
                 },

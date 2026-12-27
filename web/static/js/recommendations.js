@@ -160,7 +160,7 @@
     const today = cstDateStr();
     const todays = rows.filter(function (it) { return it.trade_date === today; });
     if (!todays.length) {
-      el.innerHTML = '<div class="pred-empty">今日无满足条件的推荐(信号未触发或盘后未生成, 生成时点 15:40)</div>';
+      el.innerHTML = '<div class="pred-empty">今日无满足条件的推荐（交易日盘后 15:40 自动生成；若尚未生成或无标的触发规则信号，均会显示为空。规则与生成记录见上方「预测看板」）</div>';
       return;
     }
     el.innerHTML = todays.map(itemHTML).join('')

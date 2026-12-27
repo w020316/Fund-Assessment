@@ -158,6 +158,18 @@ class TestNewsSearch:
             client.post("/api/news/search", json={"query": "降准"})
         assert mock_fn.call_count == 2
 
+    def test_search_unconfigured_tavily_sets_meta(self, client):
+        """未配置 TAVILY_API_KEY 且结果为空时,_meta 必须标 configured=False 与原因"""
+        empty = {"query": "半导体", "results": [], "summary": "未检索到相关消息", "sentiment": "中性"}
+        with patch("web.routes.news.ai_search", new=AsyncMock(return_value=empty)), \
+             patch("src.core.ai_service._get_tavily_api_key", return_value=""):
+            resp = client.post("/api/news/search", json={"query": "半导体"})
+        assert resp.status_code == 200
+        meta = resp.json()["_meta"]
+        assert meta["quality_score"] == 0.0
+        assert meta["configured"] is False
+        assert "TAVILY_API_KEY" in meta["unavailable_reason"]
+
 
 @pytest.fixture
 def tolerant_client():

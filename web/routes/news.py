@@ -130,10 +130,18 @@ async def news_search(req: SearchRequest):
     try:
         data = await ai_search(req.query)
         # 无结果 = 检索未真正生效(如 TAVILY_API_KEY 未配置时 _ai_search 静默返回 [])。
-        # 此时必须显式 quality_score=0.0,否则 meta 仍报 80.0 且 data_source="tavily+llm",
-        # 把"检索没生效"伪装成"检索健康",线上无法观测降级。
-        quality_score = 0.0 if not data.get("results") else None
-        return {"data": data, "_meta": _build_meta("tavily+llm", cached=False, quality_score=quality_score)}
+        # 此时必须显式 quality_score=0.0,并在 _meta 中标注 configured/unavailable_reason。
+        has_results = bool(data.get("results"))
+        quality_score = 0.0 if not has_results else None
+        meta = _build_meta("tavily+llm", cached=False, quality_score=quality_score)
+        if not has_results:
+            from src.core.ai_service import _get_tavily_api_key
+            if not _get_tavily_api_key():
+                meta["configured"] = False
+                meta["unavailable_reason"] = "智能检索服务未启用：服务端未配置 TAVILY_API_KEY"
+            else:
+                meta["configured"] = True
+        return {"data": data, "_meta": meta}
     except Exception as e:
         from loguru import logger
         logger.warning(f"news_search failed: {e}")

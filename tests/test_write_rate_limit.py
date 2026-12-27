@@ -71,6 +71,7 @@ class TestWriteRateLimit:
         detail = resp.json()["detail"]
         assert detail["code"] == "WRITE_RATE_LIMITED"
         assert detail["retryable"] is True
+        assert detail["retry_after_s"] == 60
         assert detail["limit"] == "10/minute"
         assert detail["message"], "429 必须带可读原因"
         assert resp.headers.get("Retry-After") == "60"

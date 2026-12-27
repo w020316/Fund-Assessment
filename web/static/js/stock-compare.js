@@ -132,9 +132,17 @@
     try {
       const resp = await fetch('/api/strategy/compare-ma-cross', { method: 'POST', headers, body: JSON.stringify(payload) });
       if (!resp.ok) {
-        let detail = `HTTP ${resp.status}`;
-        try { detail = (await resp.json()).detail || detail; } catch { /* 保留状态码 */ }
-        status(`对比失败：${detail}`, 'error');
+        let body = null;
+        try { body = await resp.json(); } catch { /* 非 JSON 忽略 */ }
+        if (resp.status === 429) {
+          const wait = Number(body?.detail?.retry_after_s) || 0;
+          const waitText = wait > 0 ? `约 ${Math.ceil(wait)} 秒后再试` : '请稍后重试';
+          status(`对比失败：计算请求过于频繁，${waitText}（本接口每分钟最多 2 次；全站写操作合计每分钟最多 10 次）。`, 'error');
+          return;
+        }
+        let detail = body?.detail;
+        if (detail && typeof detail === 'object') detail = detail.message || JSON.stringify(detail);
+        status(`对比失败：${detail || `HTTP ${resp.status}`}`, 'error');
         return;
       }
       result = await resp.json();

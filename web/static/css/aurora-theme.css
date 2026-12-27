@@ -251,7 +251,8 @@ body.hud-theme .freshness-badge{
 }
 body.hud-theme .badge-realtime{background:rgba(52,211,153,.12);color:#6EE7B7;border:1px solid rgba(52,211,153,.28)}
 body.hud-theme .badge-delayed{background:rgba(245,165,36,.12);color:#FBBF5C;border:1px solid rgba(245,165,36,.28)}
-body.hud-theme .badge-mock{background:rgba(255,90,95,.12);color:#FF8589;border:1px solid rgba(255,90,95,.30)}
+body.hud-theme .badge-mock,
+body.hud-theme .badge-unavailable{background:rgba(148,163,184,.12);color:var(--qf-text-2,#94A3B8);border:1px solid rgba(148,163,184,.28)}
 
 /* ---------- 10. 弹窗 / Toast ---------- */
 body.hud-theme .modal-mask{background:rgba(4,7,14,.78)}

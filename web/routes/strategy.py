@@ -145,6 +145,7 @@ class BacktestResponse(BaseModel):
     trades: int
     warning: str = "假设性回测：因子为当前快照，存在未来函数偏差，且未扣交易成本"
     partial: bool = False
+    unavailable_reason: str | None = None
 
 
 class StrategyInfo(BaseModel):
@@ -662,6 +663,11 @@ async def backtest(req: BacktestRequest):
         # R-06:候选池取不到时上游明确失败,不返回全零冒充"回测完成"
         if result.get("error") == "DATA_SOURCE_UNAVAILABLE":
             raise HTTPException(status_code=503, detail=result.get("error_message") or "行情数据源暂不可用")
+        no_trades_reason = (
+            "无有效回测交易（上游历史 K 线可能不可用或区间内未触发信号）"
+            if int(result.get("trades") or 0) == 0 and result.get("partial", False)
+            else None
+        )
         return BacktestResponse(
             strategy=req.strategy, stock_code=req.stock_code,
             total_return=result["total_return"],
@@ -672,6 +678,7 @@ async def backtest(req: BacktestRequest):
             trades=result["trades"],
             warning=result.get("warning") or BacktestResponse.model_fields["warning"].default,
             partial=result.get("partial", False),
+            unavailable_reason=no_trades_reason,
         )
     except asyncio.TimeoutError:
         logger.warning(f"backtest {req.strategy} 超时({BACKTEST_TIMEOUT_SECONDS}s)")

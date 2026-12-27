@@ -73,7 +73,7 @@
         <label for="endDate">结束日期（可选）<input id="endDate" type="date"></label>
       </div>
       <p class="muted">日期留空默认回看近一年；网格默认 MA_short 3–11、MA_long 10/15/20/25/30/35/40。计算沿用管理员鉴权，每分钟最多 2 次，与回测共用同一把单飞锁；单只失败不影响其余标的的排名。</p>
-      <label class="auth" for="adminToken">管理令牌（可选）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
+      <label class="auth" for="adminToken">管理令牌（运行必填，留空则尝试读取主站已保存令牌）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
       <div class="actions"><button id="runCompare" class="primary" type="submit">运行对比</button></div>
       <p id="status" role="status" aria-live="polite">输入至少 2 只股票代码后运行；逐票拉取 K 线，股票越多耗时越长。</p>
     </section>
@@ -87,7 +87,7 @@
   </section>
   <footer>方法与「MA 参数热力图」页同源（数据 → 信号 → 回测 → 参数优化 → 横向对比）。结果不构成投资建议。</footer>
 </main>
-<script src="/static/js/stock-compare.js"></script>
+<script src="/static/js/stock-compare.js?v=20261227a"></script>
   <script src="/static/js/standalone-nav.js?v=20261227a"></script>
 </body>
 </html>

@@ -606,11 +606,20 @@ async def stock_signals(
 
 @router.get("/fund_realtime")
 async def fund_realtime(codes: str = Query(..., description="基金代码，逗号分隔")):
-    cache_key = f"market:fund_realtime:{codes}"
+    code_list = [c.strip() for c in codes.split(",") if c.strip()]
+    if not code_list or any(not _CODE_RE.fullmatch(c) for c in code_list):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_STOCK_CODE",
+                "message": "基金代码必须是 6 位数字(多个代码用逗号分隔)。",
+                "field": "codes",
+            },
+        )
+    cache_key = f"market:fund_realtime:{','.join(code_list)}"
     cached = cache.get(cache_key)
     if cached is not None:
         return {"data": cached, "_meta": _build_meta("akshare", cached=True)}
-    code_list = [c.strip() for c in codes.split(",") if c.strip()]
     data_source = "akshare"
     if _HAS_AKSHARE:
         result: list[FundRealtimeItem] = []
@@ -1801,7 +1810,7 @@ def _detail_completeness(payload_data: dict) -> tuple[dict, float]:
 
 
 @router.get("/stock_detail")
-async def stock_detail(code: str = Query(..., description="股票代码")):
+async def stock_detail(code: str = Depends(_code_strict)):
     # 缓存键加 v2：旧键里存的是裸 data（无质量分），新键存"数据 + 评分依据"，
     # 换版本可避免读到旧结构后把质量分算成 0。
     cache_key = f"market:stock_detail:v2:{code}"
@@ -1872,13 +1881,17 @@ async def stock_detail(code: str = Query(..., description="股票代码")):
                 "mixed",
                 cached=False,
                 quality_score=0.0,
-                extra={"sections": sections, "completeness": completeness},
+                extra={
+                    "sections": sections,
+                    "completeness": completeness,
+                    "unavailable_reason": "未获取到该标的详情数据",
+                },
             ),
         }
 
 
 @router.get("/stock_kline_summary")
-async def stock_kline_summary(code: str = Query(..., description="股票代码")):
+async def stock_kline_summary(code: str = Depends(_code_strict)):
     """个股区间摘要（最新收盘 / 30日高低 / 均量），供详情面板异步补拉。
 
     背景（2026-11-07 U6）：个股详情主接口只等 K 线 1.2s，超时返回空区间；
@@ -1900,9 +1913,10 @@ async def stock_kline_summary(code: str = Query(..., description="股票代码")
         data = {}
     if data:
         cache.set(cache_key, data, ttl=300)
+    extra = None if data else {"unavailable_reason": "未获取到该标的近期 K 线区间数据"}
     return {
         "data": data or {},
-        "_meta": _build_meta("mixed", cached=False, quality_score=100.0 if data else 0.0),
+        "_meta": _build_meta("mixed", cached=False, quality_score=100.0 if data else 0.0, extra=extra),
     }
 
 
@@ -1917,13 +1931,13 @@ class MarketWideStatsResponse(BaseModel):
 
 class NorthboundFlowItem(BaseModel):
     date: str = ""
-    total_net_inflow: float = 0.0
+    total_net_inflow: float | None = None
     # A-01(2026-11-17):拆不出来时必须是 None(前端渲染「—」),不能用 0.0 冒充
     # "沪股通净流入 0 元"。
     sh_net_inflow: float | None = None
     sz_net_inflow: float | None = None
     # False 表示只有合计、没有沪深拆分明细(上游净额字段已停更时的恢复路径)
-    sh_sz_split_available: bool = True
+    sh_sz_split_available: bool = False
 
 
 @router.get("/northbound")
@@ -1937,32 +1951,34 @@ async def northbound():
         data = await asyncio.to_thread(ds2.get_northbound_flow_realtime)
         if not data:
             return {
-                "data": NorthboundFlowItem().model_dump(),
+                "data": NorthboundFlowItem(sh_sz_split_available=False).model_dump(),
                 "_meta": _build_meta(
                     "eastmoney", cached=False, quality_score=0.0,
                     extra={"unavailable_reason": ds2.NORTHBOUND_NET_NOTE},
                 ),
             }
+        split_ok = data.get("sh_sz_split_available", True) is not False
+        raw_total = data.get("total_net_inflow")
         result = NorthboundFlowItem(
             date=_safe_str(data.get("date", "")),
-            total_net_inflow=_safe_float(data.get("total_net_inflow", 0)),
+            total_net_inflow=_safe_float(raw_total) if raw_total is not None else None,
             # 只有合计、没有沪深拆分时必须给 None:0.0 会被读成"净流入恰为 0"
             sh_net_inflow=(
                 _safe_float(data.get("sh_net_inflow", 0))
-                if data.get("sh_sz_split_available", True) is not False else None
+                if split_ok and data.get("sh_net_inflow") is not None else None
             ),
             sz_net_inflow=(
                 _safe_float(data.get("sz_net_inflow", 0))
-                if data.get("sh_sz_split_available", True) is not False else None
+                if split_ok and data.get("sz_net_inflow") is not None else None
             ),
-            sh_sz_split_available=bool(data.get("sh_sz_split_available", True)),
+            sh_sz_split_available=bool(split_ok),
         )
         cache.set(cache_key, result.model_dump())
         return {"data": result.model_dump(), "_meta": _build_meta("eastmoney", cached=False)}
     except Exception as e:
         logger.warning(f"northbound failed: {e}")
         return {
-            "data": NorthboundFlowItem().model_dump(),
+            "data": NorthboundFlowItem(sh_sz_split_available=False).model_dump(),
             "_meta": _build_meta(
                 "eastmoney", cached=False, quality_score=0.0,
                 extra={"unavailable_reason": ds2.NORTHBOUND_NET_NOTE},

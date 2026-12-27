@@ -143,10 +143,48 @@
       + '<div class="sf-foot">规则引擎按固定阈值计算，只做定位参考，不预测收益、不构成投资建议；输入仅保存在本机浏览器。</div>';
   }
 
-  function run() {
-    var capital = Math.max(0, num(($('sfCapital') || {}).value));
-    var time = Math.max(1, num(($('sfTime') || {}).value));
-    var drawdown = Math.max(1, num(($('sfDrawdown') || {}).value));
+  var BOUNDS = {
+    sfCapital: { key: 'capital', label: '可投入资金（万元）', min: 0, max: 100000 },
+    sfTime: { key: 'time', label: '每日盯盘时间（分钟）', min: 1, max: 1440 },
+    sfDrawdown: { key: 'drawdown', label: '可承受最大回撤（%）', min: 1, max: 60 }
+  };
+
+  function validateInputs() {
+    var errors = [];
+    var firstBad = null;
+    var vals = {};
+    ['sfCapital', 'sfTime', 'sfDrawdown'].forEach(function (id) {
+      var rule = BOUNDS[id];
+      var el = $(id);
+      var raw = el ? String(el.value).trim() : '';
+      var n = raw === '' ? NaN : Number(raw);
+      if (!isFinite(n) || n < rule.min || n > rule.max) {
+        errors.push(rule.label + '需在 ' + rule.min + ' ~ ' + rule.max + ' 之间');
+        if (!firstBad && el) firstBad = el;
+      } else {
+        vals[rule.key] = n;
+      }
+    });
+    return { errors: errors, firstBad: firstBad, vals: vals };
+  }
+
+  function run(focusOnError) {
+    var box = $('sfResult');
+    var check = validateInputs();
+    if (check.errors.length) {
+      if (box) {
+        box.innerHTML = '<div class="sf-empty" style="color:var(--color-up);border-color:var(--color-up);">'
+          + esc('输入超出允许范围：' + check.errors.join('；') + '。请修正后重新生成。')
+          + '</div>';
+      }
+      if (focusOnError && check.firstBad && typeof check.firstBad.focus === 'function') {
+        check.firstBad.focus();
+      }
+      return;
+    }
+    var capital = check.vals.capital;
+    var time = check.vals.time;
+    var drawdown = check.vals.drawdown;
     var rows = POOL.map(function (s) { return scoreOf(s, capital, time, drawdown); });
     render(rows, capital, time, drawdown);
     try {
@@ -159,9 +197,13 @@
       var raw = localStorage.getItem(LS_KEY);
       if (!raw) return;
       var v = JSON.parse(raw) || {};
-      if ($('sfCapital') && isFinite(Number(v.capital))) $('sfCapital').value = v.capital;
-      if ($('sfTime') && isFinite(Number(v.time))) $('sfTime').value = v.time;
-      if ($('sfDrawdown') && isFinite(Number(v.drawdown))) $('sfDrawdown').value = v.drawdown;
+      ['sfCapital', 'sfTime', 'sfDrawdown'].forEach(function (id) {
+        var rule = BOUNDS[id];
+        var val = Number(v[rule.key]);
+        if ($(id) && isFinite(val) && val >= rule.min && val <= rule.max) {
+          $(id).value = val;
+        }
+      });
     } catch (e) { /* 忽略损坏的本地配置 */ }
   }
 
@@ -171,16 +213,16 @@
     var btn = $('sfRunBtn');
     if (btn && !btn.dataset.sfBound) {
       btn.dataset.sfBound = '1';
-      btn.addEventListener('click', run);
+      btn.addEventListener('click', function () { run(true); });
     }
     ['sfCapital', 'sfTime', 'sfDrawdown'].forEach(function (id) {
       var el = $(id);
       if (el && !el.dataset.sfBound) {
         el.dataset.sfBound = '1';
-        el.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') run(); });
+        el.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') run(true); });
       }
     });
-    run();
+    run(false);
   }
 
   window.StrategyFit = { run: run };

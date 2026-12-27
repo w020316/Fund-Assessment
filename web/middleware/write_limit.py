@@ -43,6 +43,7 @@ async def write_rate_limit_middleware(request: Request, call_next):
                     "code": "WRITE_RATE_LIMITED",
                     "message": "写操作过于频繁(每分钟最多 10 次),请稍后重试。",
                     "retryable": True,
+                    "retry_after_s": 60,
                     "limit": "10/minute",
                 }
             },

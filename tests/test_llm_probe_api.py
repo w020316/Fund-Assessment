@@ -273,3 +273,25 @@ class TestProbeByTier:
         ).json()
         assert body["total"] == 1
         assert body["results"][0]["provider"] == "agnes"
+
+    def test_health_llm_reflects_last_probe(self, monkeypatch, probe_client):
+        client, router = probe_client
+        monkeypatch.setenv("ADMIN_TOKEN", "test-admin-token")
+        for key, value in _ROUTING_ENV.items():
+            monkeypatch.setenv(key, value)
+        router._load_from_env()
+        before = client.get("/api/health/llm").json()
+        assert before["availability_basis"] == "config_and_circuit"
+        assert before["last_probe_at"] is None
+        monkeypatch.setattr(
+            router, "_call_provider",
+            lambda p, *a, **kw: LLMResponse(content="pong", provider=p.name, model=p.model, latency_ms=1.0),
+        )
+        client.post(
+            "/api/health/llm/probe?provider=agnes",
+            headers={"Authorization": "Bearer test-admin-token"},
+        )
+        after = client.get("/api/health/llm").json()
+        assert after["availability_basis"] == "probe"
+        assert after["last_probe_at"] is not None
+        assert after["providers"]["agnes"]["last_probe"]["ok"] is True

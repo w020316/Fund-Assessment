@@ -78,7 +78,7 @@
     @media (max-width: 850px) { .fields, .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .report-grid { grid-template-columns: 1fr; } }
     @media (max-width: 480px) { main { padding: 18px 14px 40px; } .panel { padding: 16px; } .fields { grid-template-columns: 1fr; } .metric { padding: 12px; } .metric strong { font-size: 20px; } nav { gap: 8px; } }
   </style>
-  <script src="/static/js/factor-research.js" defer></script>
+  <script src="/static/js/factor-research.js?v=20261227a" defer></script>
 </head>
 <body>
 <main>
@@ -123,7 +123,7 @@
         <label for="trainRatio">前段研究占比<select id="trainRatio"><option value="0.6">60%</option><option value="0.7" selected>70%</option><option value="0.8">80%</option></select></label>
       </div>
       <p class="muted">当日收盘生成因子，从次日开盘计算远期收益。前段标签若跨入测试段则剔除（purge）；尾部尚未到期的收益不填零。不根据测试段自动选择方向或调参。</p>
-      <label class="auth" for="adminToken">管理令牌（可选）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
+      <label class="auth" for="adminToken">管理令牌（运行必填，留空则尝试读取主站已保存令牌）<input id="adminToken" type="password" autocomplete="off" placeholder="沿用主页面鉴权；在此输入仅用于本次请求"></label>
       <p class="muted">点击运行会将 CSV 发送至本项目服务，不持久化、不发送第三方。计算接口沿用管理员鉴权，每分钟最多 3 次。</p>
       <div class="actions"><button id="runResearch" class="primary" type="submit">运行因子检验</button><button type="button" id="downloadReport" disabled>下载研究报告 JSON</button></div>
       <p id="status" role="status" aria-live="polite">等待历史数据。上传单只股票无法完成横截面 IC 检验。</p>

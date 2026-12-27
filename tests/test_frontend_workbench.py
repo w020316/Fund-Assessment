@@ -41,7 +41,7 @@ def test_workbench_is_default_market_landing():
     assert '<span class="hud-subtab active" data-page="workbench"' in text
     assert "workbench: { parent: 'hud-market' }," in text
     assert "'hud-market': 'workbench'," in text
-    assert '<link rel="stylesheet" href="/static/css/workbench.css">' in text
+    assert '<link rel="stylesheet" href="/static/css/workbench.css' in text
     assert re.search(r'<script src="/static/js/workbench\.js(?:\?v=[^"]+)?"></script>', text)
     # 旧总览页不再默认 active，避免两页同时显示
     assert '<div class="page active" id="page-market">' not in text

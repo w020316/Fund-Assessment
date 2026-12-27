@@ -1,5 +1,5 @@
 app:
-  name: OpenClaw量化AI炒股机器人
+  name: QuantFlow Pro
   version: "1.0"
   debug: false
   locale: zh_CN

@@ -216,7 +216,7 @@ class TestCapitalFlow:
             resp = client.get("/api/monitor/capital_flow")
         assert resp.status_code == 200
         assert resp.json()["data_quality"] == "degraded"
-        assert resp.json()["northbound_change"] == 0
+        assert resp.json()["northbound_change"] is None
 
     def test_capital_flow_degraded_on_detail_failure(self, client):
         """资金明细接口异常时 data_quality=degraded"""
@@ -253,7 +253,7 @@ class TestNorthbound:
             resp = client.get("/api/monitor/northbound")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["total_net_inflow"] == 0
+        assert data["total_net_inflow"] is None
         assert data["top_stocks"] == []
         assert data["data_quality"] == "degraded"
 
@@ -415,17 +415,17 @@ class TestCapitalFlowEmptyBranches:
         assert resp.status_code == 200
         data = resp.json()
         assert data["data_quality"] == "degraded"
-        assert data["northbound_change"] == 0
+        assert data["northbound_change"] is None
 
     def test_capital_flow_detail_empty_returns_default_degraded(self, client):
-        """明细接口返回空 dict 时返回全零 + degraded, 不产生无返回值 500"""
+        """明细接口返回空 dict 时返回 None + degraded, 不产生无返回值 500"""
         with patch("web.routes.monitor.ds2.get_northbound_flow_realtime",
                    return_value=_MOCK_NORTHBOUND), \
              patch("web.routes.monitor.ds2.get_capital_flow_detail", return_value={}):
             resp = client.get("/api/monitor/capital_flow", params={"stock_code": "600519"})
         assert resp.status_code == 200
         data = resp.json()
-        assert data["main_net_inflow"] == 0
+        assert data["main_net_inflow"] is None
         assert data["data_quality"] == "degraded"
 
 
@@ -460,5 +460,5 @@ class TestNorthboundQuantFallback:
             resp = client.get("/api/monitor/northbound")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["total_net_inflow"] == 0
+        assert data["total_net_inflow"] is None
         assert data["data_quality"] == "degraded"

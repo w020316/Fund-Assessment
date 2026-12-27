@@ -49,20 +49,20 @@ class MessageResponse(BaseModel):
 
 
 class CapitalFlowResponse(BaseModel):
-    main_net_inflow: float
-    large_order_ratio: float
-    medium_order_ratio: float
-    small_order_ratio: float
-    northbound_change: float
+    main_net_inflow: float | None = None
+    large_order_ratio: float | None = None
+    medium_order_ratio: float | None = None
+    small_order_ratio: float | None = None
+    northbound_change: float | None = None
     # P2-5 修复(2026-07-30):新增 data_quality 字段,
-    # 标记资金流数据是否因接口失败而用 0 兜底,避免用户误以为"无主力资金动向"。
+    # 标记资金流数据是否因接口失败而降级,避免用户误以为"无主力资金动向"。
     data_quality: str = "normal"  # normal | degraded
 
 
 class NorthboundResponse(BaseModel):
-    total_net_inflow: float
-    sh_net_inflow: float
-    sz_net_inflow: float
+    total_net_inflow: float | None = None
+    sh_net_inflow: float | None = None
+    sz_net_inflow: float | None = None
     top_stocks: list[dict[str, Any]]
     # P2-5 修复(2026-07-30):同上,标记北向资金数据是否降级
     data_quality: str = "normal"  # normal | degraded
@@ -232,14 +232,14 @@ async def remove_watchlist(stock_code: str):
 
 @router.get("/capital_flow", response_model=CapitalFlowResponse)
 async def capital_flow(stock_code: str = ""):
-    # P2-5 修复(2026-07-30):跟踪数据获取是否失败,失败时标记 degraded
-    northbound_change = 0.0
+    # P2-5 修复(2026-07-30) + Q-20:跟踪数据获取是否失败,失败时返回 None 并标记 degraded
+    northbound_change: float | None = None
     nb_degraded = False
     try:
         nb_data = await asyncio.to_thread(ds2.get_northbound_flow_realtime)
-        if nb_data:
+        if nb_data and nb_data.get("total_net_inflow") is not None:
             total_nb = _safe_float(nb_data.get("total_net_inflow", 0))
-            northbound_change = total_nb / 1e8 if total_nb != 0 else 0.0
+            northbound_change = round(total_nb / 1e8, 2) if total_nb != 0 else 0.0
         else:
             nb_degraded = True
     except Exception as e:
@@ -248,7 +248,7 @@ async def capital_flow(stock_code: str = ""):
     if not stock_code:
         return CapitalFlowResponse(
             main_net_inflow=0, large_order_ratio=0, medium_order_ratio=0,
-            small_order_ratio=0, northbound_change=round(northbound_change, 2),
+            small_order_ratio=0, northbound_change=northbound_change,
             data_quality="degraded" if nb_degraded else "normal",
         )
     try:
@@ -268,21 +268,19 @@ async def capital_flow(stock_code: str = ""):
                 large_order_ratio=round(large_ratio, 2),
                 medium_order_ratio=round(medium_ratio, 2),
                 small_order_ratio=round(small_ratio, 2),
-                northbound_change=round(northbound_change, 2),
+                northbound_change=northbound_change,
                 data_quality="degraded" if nb_degraded else "normal",
             )
-        # data 为空时返回默认值,避免函数无返回值导致 500
         return CapitalFlowResponse(
-            main_net_inflow=0, large_order_ratio=0, medium_order_ratio=0,
-            small_order_ratio=0, northbound_change=round(northbound_change, 2),
+            main_net_inflow=None, large_order_ratio=None, medium_order_ratio=None,
+            small_order_ratio=None, northbound_change=northbound_change,
             data_quality="degraded",
         )
     except Exception as e:
         logger.warning(f"fetch capital_flow_detail failed: {e}")
-        # capital_flow_detail 失败也算降级(主力资金明细缺失)
         return CapitalFlowResponse(
-            main_net_inflow=0, large_order_ratio=0, medium_order_ratio=0,
-            small_order_ratio=0, northbound_change=round(northbound_change, 2),
+            main_net_inflow=None, large_order_ratio=None, medium_order_ratio=None,
+            small_order_ratio=None, northbound_change=northbound_change,
             data_quality="degraded",
         )
 
@@ -301,18 +299,18 @@ async def northbound():
                     if isinstance(s, dict):
                         top_stocks.append({str(k): v for k, v in s.items()})
             return NorthboundResponse(
-                total_net_inflow=_safe_float(data.get("total_net_inflow", 0)),
-                sh_net_inflow=_safe_float(data.get("sh_net_inflow", 0)),
-                sz_net_inflow=_safe_float(data.get("sz_net_inflow", 0)),
+                total_net_inflow=_safe_float(data.get("total_net_inflow", 0)) if data.get("total_net_inflow") is not None else None,
+                sh_net_inflow=_safe_float(data.get("sh_net_inflow", 0)) if data.get("sh_net_inflow") is not None else None,
+                sz_net_inflow=_safe_float(data.get("sz_net_inflow", 0)) if data.get("sz_net_inflow") is not None else None,
                 top_stocks=top_stocks,
             )
     except Exception as e:
         logger.warning(f"fetch northbound_flow_realtime failed: {e}")
     if not _HAS_MONITOR:
         return NorthboundResponse(
-            total_net_inflow=0,
-            sh_net_inflow=0,
-            sz_net_inflow=0,
+            total_net_inflow=None,
+            sh_net_inflow=None,
+            sz_net_inflow=None,
             top_stocks=[],
             data_quality="degraded",
         )
@@ -327,13 +325,13 @@ async def northbound():
                 if isinstance(s, dict):
                     top_stocks.append({str(k): v for k, v in s.items()})
         return NorthboundResponse(
-            total_net_inflow=_safe_float(result.get("total_net_inflow", 0)),
-            sh_net_inflow=_safe_float(result.get("sh_net_inflow", 0)),
-            sz_net_inflow=_safe_float(result.get("sz_net_inflow", 0)),
+            total_net_inflow=_safe_float(result.get("total_net_inflow", 0)) if result.get("total_net_inflow") is not None else None,
+            sh_net_inflow=_safe_float(result.get("sh_net_inflow", 0)) if result.get("sh_net_inflow") is not None else None,
+            sz_net_inflow=_safe_float(result.get("sz_net_inflow", 0)) if result.get("sz_net_inflow") is not None else None,
             top_stocks=top_stocks,
         )
     except Exception:
         return NorthboundResponse(
-            total_net_inflow=0, sh_net_inflow=0, sz_net_inflow=0, top_stocks=[],
+            total_net_inflow=None, sh_net_inflow=None, sz_net_inflow=None, top_stocks=[],
             data_quality="degraded",
         )

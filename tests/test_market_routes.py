@@ -296,7 +296,8 @@ class TestNorthbound:
             resp = client.get("/api/market/northbound")
         assert resp.status_code == 200
         data = resp.json()["data"]
-        assert data["total_net_inflow"] == 0.0
+        assert data["total_net_inflow"] is None
+        assert data["sh_sz_split_available"] is False
         assert resp.json()["_meta"]["quality_score"] == 0.0
 
 

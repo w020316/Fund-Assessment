@@ -15,6 +15,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
@@ -310,6 +311,7 @@ class LLMRouter:
     def __init__(self):
         self._providers: list[LLMProvider] = []
         self._token_buckets: dict = {}  # {provider_name: TokenBucket}
+        self._last_probe: dict[str, dict] = {}
         self._load_from_env()
 
     def _load_from_env(self):
@@ -1181,21 +1183,36 @@ class LLMRouter:
                     timeout=timeout,
                 )
                 provider.record_success()
+                lat = round(resp.latency_ms or (time.monotonic() - start) * 1000, 1)
+                self._last_probe[provider.name] = {
+                    "ok": True,
+                    "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "latency_ms": lat,
+                    "error": "",
+                }
                 results.append({
                     "provider": provider.name,
                     "model": resp.model,
                     "ok": True,
-                    "latency_ms": round(resp.latency_ms or (time.monotonic() - start) * 1000, 1),
+                    "latency_ms": lat,
                     "sample": (resp.content or "")[:40],
                 })
             except Exception as e:
                 provider.record_failure()
+                lat = round((time.monotonic() - start) * 1000, 1)
+                safe_err = self._sanitize_error(e, provider)
+                self._last_probe[provider.name] = {
+                    "ok": False,
+                    "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "latency_ms": lat,
+                    "error": safe_err,
+                }
                 results.append({
                     "provider": provider.name,
                     "model": hop_model or provider.model,
                     "ok": False,
-                    "latency_ms": round((time.monotonic() - start) * 1000, 1),
-                    "error": self._sanitize_error(e, provider),
+                    "latency_ms": lat,
+                    "error": safe_err,
                 })
 
         payload = {
@@ -1220,6 +1237,7 @@ class LLMRouter:
         """
         result = {}
         for provider in self._providers:
+            last_probe = self._last_probe.get(provider.name)
             result[provider.name] = {
                 "available": provider.is_available,
                 "model": provider.model,
@@ -1234,6 +1252,7 @@ class LLMRouter:
                 "protocol": provider.protocol or provider.provider_type.value,
                 "free_tier": provider.free_tier,
                 "same_upstream_as": SAME_UPSTREAM.get(provider.name),
+                "last_probe": last_probe,
             }
         return result
 

@@ -293,14 +293,21 @@
       var chain = Array.isArray(tiers[k]) ? tiers[k] : [];
       return k + '=' + (chain.length ? chain.join('→') : '—');
     }).join(' / ');
+    var basisText = resp.availability_basis === 'probe'
+      ? ('已于 ' + (resp.last_probe_at || '—') + ' 完成实探')
+      : '仅基于配置与熔断状态（尚未执行实探，点下方按钮验证连通性）';
     body.innerHTML = '<div style="margin-bottom:6px;">可用 Provider：<b style="color:' + (avail.length ? 'var(--color-down)' : 'var(--color-warning)') + ';">'
       + esc(avail.length ? avail.join('、') : '无（AI 分析不可用）') + '</b> · 共登记 ' + names.length + ' 个</div>'
+      + '<div style="margin-bottom:6px;color:var(--text-muted);font-size:11px;">判定口径：' + esc(basisText) + '</div>'
       + '<div style="margin-bottom:6px;color:var(--text-muted);">难度分层路由：' + esc(tierLine) + '</div>'
       + (names.length ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' + names.map(function (n) {
         var p = providers[n] || {};
-        var on = !!p.available;
-        return '<span style="padding:2px 8px;border-radius:999px;font-size:11px;background:' + (on ? 'rgba(52,211,153,0.12)' : 'rgba(148,163,184,0.12)')
-          + ';color:' + (on ? 'var(--color-down)' : 'var(--text-muted)') + ';">' + esc(n) + (p.free_tier ? ' · 免费' : '') + (on ? ' · 可用' : ' · 不可用') + '</span>';
+        var lp = p.last_probe;
+        var on = lp ? !!lp.ok : !!p.available;
+        var stateText = lp ? (lp.ok ? '实探正常' : '实探失败') : (p.available ? '已配置' : '不可用');
+        var tip = lp && lp.error ? (' title="' + esc(lp.error) + '"') : '';
+        return '<span' + tip + ' style="padding:2px 8px;border-radius:999px;font-size:11px;background:' + (on ? 'rgba(52,211,153,0.12)' : 'rgba(148,163,184,0.12)')
+          + ';color:' + (on ? 'var(--color-down)' : 'var(--text-muted)') + ';">' + esc(n) + (p.free_tier ? ' · 免费' : '') + ' · ' + stateText + '</span>';
       }).join('') + '</div>' : '');
   }
 
@@ -314,6 +321,7 @@
       var resp = await api('/api/health/llm/probe', { method: 'POST', throwOnError: true });
       body.innerHTML = '<pre style="white-space:pre-wrap;font-size:11px;line-height:1.6;max-height:240px;overflow:auto;color:var(--text-secondary);">'
         + esc(JSON.stringify(resp && (resp.data || resp), null, 2).slice(0, 4000)) + '</pre>';
+      loadLlmHealth();
     } catch (e) {
       body.innerHTML = '<span style="color:var(--color-warning);">探测失败：' + esc((e && e.message) || '接口无响应') + '</span>';
     } finally {

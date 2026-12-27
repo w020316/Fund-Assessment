@@ -905,6 +905,9 @@
   color: var(--wb-text);
 }
 #page-workbench .wb-check.is-miss .wb-check-val { color: var(--wb-faint); font-weight: 400; }
+#page-workbench .wb-check.is-neutral { border-color: var(--qf-panel-line-soft); background: var(--qf-neutral-soft); }
+#page-workbench .wb-check.is-neutral .wb-check-ico { color: var(--wb-dim); }
+#page-workbench .wb-check.is-neutral .wb-check-val { color: var(--wb-dim); font-weight: 500; }
 
 #page-workbench .wb-disc-note {
   margin-top: 8px;
@@ -1171,6 +1174,8 @@
 .qf-disc-chip.is-fail i { color: var(--qf-sem-warn); }
 .qf-disc-chip.is-miss { opacity: .72; }
 .qf-disc-chip.is-miss i { color: var(--qf-text-muted); }
+.qf-disc-chip.is-neutral { border-color: var(--qf-panel-line-soft); background: var(--qf-neutral-soft); }
+.qf-disc-chip.is-neutral i { color: var(--qf-text-secondary, #94a3b8); }
 .qf-disc-note {
   margin-top: 8px;
   font-size: 11px;
