@@ -150,7 +150,7 @@
     body.innerHTML = '<div style="color:var(--text-muted);">加载中…</div>';
     var results = await Promise.all([
       api('/api/fund/realtime?codes=' + encodeURIComponent(code), { throwOnError: true }).catch(function (e) { return { __err: e }; }),
-      api('/api/market/fund_history?fund_code=' + encodeURIComponent(code) + '&days=20', { throwOnError: true }).catch(function (e) { return { __err: e }; }),
+      api('/api/market/fund_history?code=' + encodeURIComponent(code) + '&days=20', { throwOnError: true }).catch(function (e) { return { __err: e }; }),
     ]);
     var rt = results[0], hist = results[1];
     var out = '';
@@ -160,12 +160,16 @@
       var rtRows = Array.isArray(rt) ? rt : ((rt && rt.data) || []);
       if (rtRows.length) {
         var r0 = rtRows[0] || {};
+        var estNav = r0.estimated_nav != null ? r0.estimated_nav : (r0.est_nav != null ? r0.est_nav : r0.nav);
+        var estPctRaw = r0.change_pct != null ? r0.change_pct : r0.est_pct;
+        var estPct = estPctRaw != null && estPctRaw !== '' ? Number(estPctRaw) : NaN;
+        var estTime = r0.update_time || r0.estimate_time || r0.time || '';
         out += '<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;">'
           + '<span style="color:var(--text-secondary);">' + esc(r0.name || r0.fund_name || code) + '</span>'
-          + '<span>估算净值：<b>' + esc(r0.est_nav != null ? r0.est_nav : (r0.nav != null ? r0.nav : '—')) + '</b></span>'
-          + '<span>估算涨跌：<b style="color:' + (isNum(Number(r0.est_pct)) ? changeColor(Number(r0.est_pct)) : 'var(--text-muted)') + ';">'
-          + esc(r0.est_pct != null ? (Number(r0.est_pct) > 0 ? '+' : '') + Number(r0.est_pct).toFixed(2) + '%' : '—') + '</b></span>'
-          + '<span style="color:var(--text-muted);">' + esc(r0.estimate_time || r0.time || '') + '</span></div>';
+          + '<span>估算净值：<b>' + esc(estNav != null ? estNav : '—') + '</b></span>'
+          + '<span>估算涨跌：<b style="color:' + (isNum(estPct) ? changeColor(estPct) : 'var(--text-muted)') + ';">'
+          + esc(isNum(estPct) ? (estPct > 0 ? '+' : '') + estPct.toFixed(2) + '%' : '—') + '</b></span>'
+          + '<span style="color:var(--text-muted);">' + esc(estTime) + '</span></div>';
       } else {
         out += '<div style="color:var(--text-muted);margin-bottom:8px;">实时估值暂无数据（可能为非交易时段或上游未返回）</div>';
       }
@@ -175,8 +179,10 @@
     } else {
       var hRows = Array.isArray(hist) ? hist : ((hist && (hist.data || hist.history)) || []);
       if (hRows.length) {
+        // 后端按日期升序返回，这里取尾部最新 20 条并倒序展示（最新在前）
+        var latestRows = hRows.slice(-20).reverse();
         out += '<div class="table-wrap" tabindex="0" style="max-height:220px;overflow-y:auto;"><table><thead><tr><th>日期</th><th>单位净值</th><th>日涨跌</th></tr></thead><tbody>'
-          + hRows.slice(0, 20).map(function (h) {
+          + latestRows.map(function (h) {
             var pct = Number(h.change_pct != null ? h.change_pct : h.pct);
             return '<tr><td>' + esc(h.date || h.nav_date || '') + '</td><td>' + esc(h.nav != null ? h.nav : (h.unit_nav != null ? h.unit_nav : '—'))
               + '</td><td style="color:' + (isNum(pct) ? changeColor(pct) : 'var(--text-muted)') + ';">'

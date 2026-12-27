@@ -56,13 +56,13 @@
     if (!isNum(v) || v === 0) return '';
     return v > 0 ? 'is-up' : 'is-down';
   }
-  /** 指数成交额单位：万元 → 亿/万亿 */
+  /** 指数成交额单位：万元 → 亿/万亿（与顶栏/行情总览口径一致） */
   function fmtAmountWan(v) {
     if (!isNum(v)) return '—';
     var yi = v / 1e4;
-    if (yi >= 1e4) return (yi / 1e4).toFixed(2) + '万亿';
-    if (yi >= 1) return yi.toFixed(0) + '亿';
-    return (v * 1e4 / 1e8).toFixed(2) + '亿';
+    if (Math.abs(yi) >= 1e4) return (yi / 1e4).toFixed(2) + '万亿';
+    if (Math.abs(yi) >= 1) return yi.toFixed(2) + '亿';
+    return v.toFixed(0) + '万';
   }
   /** 个股成交额单位：元 */
   function fmtYuanAmount(v) {

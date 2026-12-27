@@ -529,7 +529,55 @@ ma_cross_strategy = make_ma_cross_strategy()
 
 class BacktestEngine:
     def __init__(self, data_manager: Optional[DataSourceManager] = None):
+        self._use_ds2_fallback = data_manager is None
         self._data_manager = data_manager or DataSourceManager()
+
+    def _fetch_kline_df(self, stock_code: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        try:
+            kline_result = self._data_manager.get_history_kline(stock_code, start_date, end_date)
+            df = kline_result.data.copy()
+        except Exception as e:
+            logger.error(f"Failed to get kline data for {stock_code}: {e}")
+            df = None
+        if (df is None or df.empty) and self._use_ds2_fallback:
+            df = self._fetch_kline_via_ds2(stock_code, start_date, end_date)
+        return df
+
+    @staticmethod
+    def _fetch_kline_via_ds2(stock_code: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+        """主源(akshare 东财)不可用时回退至 mootdx→东财→新浪 日线 K 线链（Q-22）。"""
+        from src.core import data_source_v2 as ds2
+
+        try:
+            start_dt = date.fromisoformat(start_date[:10])
+            today = date.today()
+            span_days = max(1, (today - start_dt).days)
+            count = max(120, min(1500, int(span_days * 0.85) + 60))
+            rows = ds2.get_kline_mootdx(stock_code, period="daily", count=count)
+        except Exception as e:
+            logger.warning(f"ds2 kline fallback failed for {stock_code}: {e}")
+            return None
+        if not rows:
+            return None
+        records = [
+            {
+                "日期": str(r.get("date", ""))[:10],
+                "开盘": r.get("open"),
+                "最高": r.get("high"),
+                "最低": r.get("low"),
+                "收盘": r.get("close"),
+                "成交量": r.get("volume", 0.0),
+                "成交额": r.get("amount", 0.0),
+            }
+            for r in rows
+            if start_date[:10] <= str(r.get("date", ""))[:10] <= end_date[:10]
+        ]
+        if not records:
+            return None
+        df = pd.DataFrame(records)
+        df.sort_values("日期", inplace=True)
+        df.reset_index(drop=True, inplace=True)
+        return df
 
     def run(
         self,
@@ -539,18 +587,7 @@ class BacktestEngine:
         end_date: str,
         initial_capital: float = 1_000_000.0,
     ) -> BacktestResult:
-        try:
-            kline_result = self._data_manager.get_history_kline(
-                stock_code, start_date, end_date
-            )
-            df = kline_result.data.copy()
-        except Exception as e:
-            logger.error(f"Failed to get kline data for {stock_code}: {e}")
-            return BacktestResult(
-                total_return=0.0, annual_return=0.0, max_drawdown=0.0,
-                sharpe_ratio=0.0, win_rate=0.0, profit_loss_ratio=0.0,
-                trade_count=0, equity_curve=[initial_capital], trades=[],
-            )
+        df = self._fetch_kline_df(stock_code, start_date, end_date)
 
         if df is None or df.empty:
             logger.warning(f"No data for {stock_code} from {start_date} to {end_date}")
@@ -970,12 +1007,7 @@ class BacktestEngine:
         if long_windows is None:
             long_windows = range(10, 41, 5)
 
-        try:
-            kline_result = self._data_manager.get_history_kline(stock_code, start_date, end_date)
-            df = kline_result.data.copy()
-        except Exception as e:
-            logger.error(f"Failed to get kline data for {stock_code}: {e}")
-            df = None
+        df = self._fetch_kline_df(stock_code, start_date, end_date)
 
         grid: list[dict] = []
         results_by_combo: dict[tuple[int, int], BacktestResult] = {}
@@ -1032,7 +1064,7 @@ class BacktestEngine:
             best["skewness"] = best_result.skewness
             best["kurtosis"] = best_result.kurtosis
             best["monthly_returns"] = best_result.monthly_returns
-        return {
+        payload: dict = {
             "stock_code": stock_code,
             "start_date": start_date,
             "end_date": end_date,
@@ -1040,3 +1072,6 @@ class BacktestEngine:
             "best": best,
             "plateau": _analyze_plateau(grid),
         }
+        if df is None or df.empty:
+            payload["unavailable_reason"] = "未获取到该标的在指定区间的历史 K 线（上游数据源不可用或区间无交易数据）"
+        return payload

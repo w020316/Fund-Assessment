@@ -826,7 +826,7 @@ def test_index_cards_drop_synthetic_sparkline_and_explain_missing_amount():
     # ② 卡片出口
     assert 'class="qf-idx-dir"' in html, "指数卡缺少方向箭头节点 .qf-idx-dir"
     assert 'class="qf-idx-amount"' in html, "指数卡缺少成交额节点 .qf-idx-amount"
-    assert "成交 " in html and "fmtMoney(idx.amount)" in html, "成交额未按「成交 1.23亿」渲染"
+    assert "成交 " in html and "fmtIndexAmount(idx.amount, idx.amount_unit)" in html, "成交额未按指数单位口径渲染"
     # ③ 缺失必须解释, 且不得用 Number() 归一
     assert "上游未返回成交额" in html, "成交额缺失时未给出原因"
     assert "fmtMoney(Number(" not in html, "成交额经 Number() 归一(缺失会被画成 0.00)"

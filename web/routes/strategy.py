@@ -779,11 +779,18 @@ async def optimize_ma_cross(request: Request, req: OptimizeMaCrossRequest) -> di
     except Exception as e:
         logger.exception(f"optimize_ma_cross {stock_code} 执行失败: {e}")
         raise HTTPException(status_code=503, detail="参数优化执行失败，请稍后重试")
-    return {
+    clean = _sanitize_floats(result)
+    resp_body: dict[str, Any] = {
         # D-04: 网格与最优组合里的 inf/nan 一律换成 null, 否则 JSON 序列化即 500
-        "data": _sanitize_floats(result),
+        "data": clean,
         "warning": "量化策略存在失效可能，历史回测不代表未来收益；网格最优点通常是过拟合幸存者，实盘请先小资金验证。",
     }
+    if not clean.get("grid"):
+        resp_body["_meta"] = {
+            "degraded": True,
+            "unavailable_reason": clean.get("unavailable_reason") or "未取得该区间的有效历史 K 线或无有效参数组合",
+        }
+    return resp_body
 
 
 class CompareMaCrossRequest(BaseModel):
@@ -852,10 +859,16 @@ async def compare_ma_cross(request: Request, req: CompareMaCrossRequest) -> dict
     # D-04: 用显式排名键(缺失排末尾 + IR 降序), nan/inf 已在上一行被换成 None;
     # Python 的 sort 是稳定排序, 同 IR 的标的两次请求顺序完全一致。
     entries.sort(key=_rank_key)
-    return {
+    resp_body: dict[str, Any] = {
         "data": {"results": entries, "start_date": start.isoformat(), "end_date": end.isoformat()},
         "warning": "各标的取的是各自网格最优组合（幸存者偏差），横向排名仅反映同一区间内策略表现的相对差异；历史回测不代表未来收益。",
     }
+    if not any(entry.get("best") for entry in entries):
+        resp_body["_meta"] = {
+            "degraded": True,
+            "unavailable_reason": "全部标的均未取得有效历史 K 线或无有效参数组合",
+        }
+    return resp_body
 
 
 @router.post("/validate", dependencies=[Depends(require_admin)])

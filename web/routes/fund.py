@@ -608,19 +608,22 @@ async def fund_realtime(codes: str = Query(..., max_length=200,
 
 @router.get("/history")
 async def fund_history(code: str = Query(..., pattern=r"^\d{6}$", description="6 位基金代码"),
-                       period: str = Query("1y", max_length=8, description="周期，如 1y/6m/3y")):
+                       period: str = Query("1y", max_length=8, description="周期，如 1y/6m/3y"),
+                       days: int | None = Query(None, ge=1, le=500, description="仅保留最近 N 条交易日净值（1–500）")):
     """基金历史净值。"""
     # P2-4 修复:历史净值缓存 300s(日级更新数据,5分钟足够,避免重复拉取)
     cache_key = f"fund_history:{code}:{period}"
     cached = _fund_cache.get(cache_key)
     if cached is not None:
-        return {"data": cached, "code": code, "period": period, "_meta": {"cached": True}}
+        sliced = cached[-days:] if days is not None else cached
+        return {"data": sliced, "code": code, "period": period, "_meta": {"cached": True}}
     # P1 修复(2026-07-31):添加 try/except,数据源异常时返回空数据而非 500
     try:
         data = await asyncio.to_thread(get_fund_history_tencent, code, period)
         if data:
             _fund_cache.set(cache_key, data, ttl=300)
-        return {"data": data, "code": code, "period": period, "_meta": {"cached": False}}
+        sliced = data[-days:] if days is not None else data
+        return {"data": sliced, "code": code, "period": period, "_meta": {"cached": False}}
     except Exception as e:
         logger.warning(f"fund_history failed: {e}")
         return {"data": [], "code": code, "period": period, "_meta": {"cached": False, "quality_score": 0.0}}

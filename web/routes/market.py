@@ -339,6 +339,8 @@ class IndexRealtimeItem(BaseModel):
     change_pct: float | None = None
     volume: float | None = None
     amount: float | None = None
+    # 腾讯指数行情 parts[37] 口径为万元；显式透出单位供前端统一换算（Q-04 / C-03）
+    amount_unit: str = "wan_yuan"
 
 
 class HotStocksItem(BaseModel):
@@ -645,13 +647,15 @@ async def fund_realtime(codes: str = Query(..., description="基金代码，逗�
 
 @router.get("/fund_history")
 async def fund_history(
-    code: str = Query(..., description="基金代码"),
+    code: str = Depends(_code_strict),
     period: str = Query("1y", description="周期: 1m/3m/6m/1y/3y/all"),
+    days: Optional[int] = Query(None, ge=1, le=500, description="仅保留最近 N 条交易日净值（1–500）"),
 ):
     cache_key = f"market:fund_history:{code}:{period}"
     cached = cache.get(cache_key)
     if cached is not None:
-        return {"data": cached, "_meta": _build_meta("akshare", cached=True)}
+        sliced = cached[-days:] if days is not None else cached
+        return {"data": sliced, "_meta": _build_meta("akshare", cached=True)}
     data_source = "akshare"
     if _HAS_AKSHARE:
         try:
@@ -660,12 +664,13 @@ async def fund_history(
                 result = await asyncio.to_thread(_fund_history_tencent_fallback, code, period)
                 data_source = "tencent"
                 cache.set(cache_key, result, ttl=300)
-                return {"data": result, "_meta": _build_meta(data_source, cached=False)}
+                sliced = result[-days:] if days is not None else result
+                return {"data": sliced, "_meta": _build_meta(data_source, cached=False)}
             period_days = {"1m": 30, "3m": 90, "6m": 180, "1y": 365, "3y": 1095, "all": 99999}
-            days = period_days.get(period, 365)
-            cutoff = datetime.now() - timedelta(days=days)
+            window_days = period_days.get(period, 365)
+            cutoff = datetime.now() - timedelta(days=window_days)
             df["净值日期"] = pd.to_datetime(df["净值日期"], errors="coerce")
-            df = df[df["净值日期"] >= cutoff]
+            df = df[df["净值日期"] >= cutoff].sort_values("净值日期")
             result: list[FundHistoryItem] = []
             prev_nav: Optional[float] = None
             for _, row in df.iterrows():
@@ -681,13 +686,15 @@ async def fund_history(
                 ))
                 prev_nav = nav
             cache.set(cache_key, result, ttl=300)
-            return {"data": result, "_meta": _build_meta("akshare", cached=False)}
+            sliced = result[-days:] if days is not None else result
+            return {"data": sliced, "_meta": _build_meta("akshare", cached=False)}
         except Exception as e:
             logger.warning(f"fetch fund_history via akshare failed: {e}")
     result = await asyncio.to_thread(_fund_history_tencent_fallback, code, period)
     data_source = "tencent"
     cache.set(cache_key, result, ttl=300)
-    return {"data": result, "_meta": _build_meta(data_source, cached=False)}
+    sliced = result[-days:] if days is not None else result
+    return {"data": sliced, "_meta": _build_meta(data_source, cached=False)}
 
 
 def _fund_history_tencent_fallback(code: str, period: str) -> list[FundHistoryItem]:
@@ -697,10 +704,11 @@ def _fund_history_tencent_fallback(code: str, period: str) -> list[FundHistoryIt
 
 @router.get("/index_realtime")
 async def index_realtime():
+    units_extra = {"units": {"amount": "wan_yuan", "volume": "lots"}}
     cache_key = "market:index_realtime"
     cached = cache.get(cache_key)
     if cached is not None:
-        return {"data": cached, "_meta": _build_meta("tencent", cached=True)}
+        return {"data": cached, "_meta": _build_meta("tencent", cached=True, extra=units_extra)}
     # P1 修复(2026-07-31):整个函数体包裹,确保模型构造/cache.set 异常也返回空数据而非 500
     try:
         data = await asyncio.to_thread(ds2.get_index_realtime)
@@ -717,10 +725,10 @@ async def index_realtime():
                 amount=opt_float(item.get("amount")),
             ))
         cache.set(cache_key, result)
-        return {"data": result, "_meta": _build_meta("tencent", cached=False)}
+        return {"data": result, "_meta": _build_meta("tencent", cached=False, extra=units_extra)}
     except Exception as e:
         logger.warning(f"index_realtime failed: {e}")
-        return {"data": [], "_meta": _build_meta("tencent", cached=False, quality_score=0.0)}
+        return {"data": [], "_meta": _build_meta("tencent", cached=False, quality_score=0.0, extra=units_extra)}
 
 
 _HOT_STOCKS_SOURCE_KEY = "market:hot_stocks:source"

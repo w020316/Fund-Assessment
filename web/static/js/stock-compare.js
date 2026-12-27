@@ -76,7 +76,7 @@
       const best = row.best;
       if (!best) {
         for (let i = 0; i < 7; i += 1) tr.append(cell('', '—'));
-        tr.append(cell('备注', row.error || '无有效组合', 'var(--qf-sem-critical)'));
+        tr.append(cell('备注', row.error || row.unavailable_reason || '无有效组合', 'var(--qf-sem-critical)'));
       } else {
         tr.title = `MA${best.short_window}/MA${best.long_window} · 偏差仅在该网格内相对`;
         tr.append(
@@ -96,7 +96,15 @@
       table.append(tr);
     });
     byId('report').hidden = false;
-    status('对比完成；排名仅代表同一区间内策略表现的相对差异。', 'success');
+    const validCount = results.filter((row) => !!row.best).length;
+    if (!validCount) {
+      const reason = (result._meta && result._meta.unavailable_reason) || '未取得该区间的历史 K 线或无有效参数组合';
+      status(`未产出有效对比结果：${reason}。`, 'error');
+    } else if (validCount < results.length) {
+      status(`部分完成（${validCount}/${results.length} 只有效）；排名仅代表有效标的在同一区间内的相对差异。`, 'success');
+    } else {
+      status('对比完成；排名仅代表同一区间内策略表现的相对差异。', 'success');
+    }
   }
 
   form.addEventListener('input', invalidate);

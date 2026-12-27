@@ -3575,12 +3575,21 @@ function countUpEl(el, target, decimals=2, dur=420) {
   requestAnimationFrame(step);
 }
 
-// 格式化金额
+// 格式化金额（默认元）
 function fmtMoney(n) {
   if (n == null || isNaN(n)) return '—';
   if (Math.abs(n) >= 1e8) return (n/1e8).toFixed(2) + '亿';
   if (Math.abs(n) >= 1e4) return (n/1e4).toFixed(2) + '万';
   return fmtNum(n);
+}
+
+// 格式化指数成交额（腾讯默认万元，显式 unit='yuan' 时按元换算）
+function fmtIndexAmount(n, unit) {
+  if (n == null || !isFinite(n)) return '—';
+  const yi = unit === 'yuan' ? n / 1e8 : n / 1e4;
+  if (Math.abs(yi) >= 1e4) return (yi / 1e4).toFixed(2) + '万亿';
+  if (Math.abs(yi) >= 1) return yi.toFixed(2) + '亿';
+  return (unit === 'yuan' ? n / 1e4 : n).toFixed(0) + '万';
 }
 
 // 涨跌颜色
@@ -4967,7 +4976,7 @@ async function loadIndexData() {
       : (idx.change_pct > 0 ? 'var(--qf-sem-up)' : (idx.change_pct < 0 ? 'var(--qf-sem-down)' : 'var(--qf-text-muted)'));
     const dirTitle = !pctKnown ? ('上游未返回涨跌幅（更新于 ' + _idxClock + '）')
       : ('方向：' + (idx.change_pct > 0 ? '上涨' : (idx.change_pct < 0 ? '下跌' : '平盘')) + '（更新于 ' + _idxClock + '）');
-    const amountText = amountKnown ? ('成交 ' + fmtMoney(idx.amount)) : '—';
+    const amountText = amountKnown ? ('成交 ' + fmtIndexAmount(idx.amount, idx.amount_unit)) : '—';
     const amountTitle = amountKnown ? ('成交额，按亿/万收敛（更新于 ' + _idxClock + '）')
       : ('上游未返回成交额（更新于 ' + _idxClock + '）');
     return `<div class="card" data-index-code="${escapeHtml(idx.code)}">

@@ -632,7 +632,7 @@
         card.appendChild(missingText('原因：上游未返回涨跌幅'));
       }
       if (isNum(it.amount)) {
-        card.appendChild(mk('span', 'qf-idx__amt', '额 ' + fmtAmountYi(it.amount)));
+        card.appendChild(mk('span', 'qf-idx__amt', '额 ' + fmtAmountIndex(it.amount, it.amount_unit)));
       } else {
         card.appendChild(missingText('原因：上游未返回成交额'));
       }
@@ -648,11 +648,13 @@
     });
   };
 
-  function fmtAmountYi(v) {
+  function fmtAmountIndex(v, unit) {
     if (!isNum(v)) return '—';
-    if (Math.abs(v) >= 1e8) return (v / 1e8).toFixed(2) + '亿';
-    if (Math.abs(v) >= 1e4) return (v / 1e4).toFixed(2) + '万';
-    return v.toFixed(0);
+    // 腾讯指数成交额字段默认单位为万元；未标注时按万元口径换算为亿/万亿
+    var yi = unit === 'yuan' ? v / 1e8 : v / 1e4;
+    if (Math.abs(yi) >= 1e4) return (yi / 1e4).toFixed(2) + '万亿';
+    if (Math.abs(yi) >= 1) return yi.toFixed(2) + '亿';
+    return (unit === 'yuan' ? v / 1e4 : v).toFixed(0) + '万';
   }
 
   QF.indexbar.markActive = function () {

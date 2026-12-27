@@ -64,7 +64,7 @@ async def lifespan(_app: FastAPI):
         tushare_token = cfg.get("tushare.token", "")
         data_source = DataSourceManager(tushare_token=tushare_token)
         risk_manager = RiskManager()
-        broker = SimulatedBroker(initial_cash=1_000_000.0)
+        broker = SimulatedBroker(initial_cash=800_000.0)
         executor = TradeExecutor(broker=broker, risk_manager=risk_manager)
         _HAS_CORE = True
 

@@ -57,15 +57,22 @@
     return `<div class="gm-empty">${escapeHtml(msg)}</div>`;
   }
 
+  let _fetchFailed = false;
+
   /* ---------- 数据获取(单飞 + TTL) ---------- */
   function fetchDashboard(force) {
     const now = Date.now();
     if (!force && _promise && now - _cacheAt < CACHE_TTL_MS) return _promise;
     if (!force && _cache && now - _cacheAt < CACHE_TTL_MS) return Promise.resolve(_cache);
     _cacheAt = now;
+    _fetchFailed = false;
     _promise = api('/api/global/dashboard')
-      .then((resp) => { _cache = resp && resp.data ? resp : null; return _cache; })
-      .catch(() => { _cache = null; return null; });
+      .then((resp) => {
+        if (!resp) _fetchFailed = true;
+        _cache = resp && resp.data ? resp.data : null;
+        return _cache;
+      })
+      .catch(() => { _fetchFailed = true; _cache = null; return null; });
     return _promise;
   }
 
@@ -101,7 +108,9 @@
     const core = (d && d.core_indices) || [];
     const world = (d && d.world_indices) || [];
     if (!core.length && !world.length) {
-      body.innerHTML = emptyHtml('全球指数数据暂不可用，请稍后刷新');
+      body.innerHTML = emptyHtml(_fetchFailed
+        ? '全球指数接口请求失败，请稍后重试'
+        : '上游全球指数源当前未返回数据，可在「设置 → 数据源健康」查看运行期源状态');
       return;
     }
     /* 核心指数(腾讯源 5 条)独立成「核心」组置顶;world_indices(东财 18 条)按 region 分四组。
@@ -130,7 +139,9 @@
     if (!body) return;
     const rows = (d && d.sectors) || [];
     if (!rows.length) {
-      body.innerHTML = emptyHtml('行业板块数据暂不可用，请稍后刷新');
+      body.innerHTML = emptyHtml(_fetchFailed
+        ? '行业板块接口请求失败，请稍后重试'
+        : '上游全球行业板块源当前未返回数据，可在「设置 → 数据源健康」查看运行期源状态');
       return;
     }
     const maxAbs = rows.reduce((m, r) => (isNum(r.change_pct) ? Math.max(m, Math.abs(r.change_pct)) : m), 0);
@@ -174,7 +185,18 @@
       if (hit && chips.indexOf(hit) === -1) chips.push(hit);
     });
     if (!chips.length) {
-      el.innerHTML = '<span class="gm-strip-empty">全球速览暂不可用</span>';
+      // 海外指数源中断时回退展示 core_indices 中的核心指数，并标注降级原因
+      const fallback = (d && Array.isArray(d.core_indices)) ? d.core_indices.slice(0, 6) : [];
+      if (!fallback.length) {
+        el.innerHTML = `<span class="gm-strip-empty">${_fetchFailed ? '全球速览请求失败' : '海外指数源暂不可用'}</span>`;
+        return;
+      }
+      el.innerHTML = '<span class="gm-strip-empty" title="海外指数源未返回，当前回退显示核心指数">核心指数：</span>'
+        + fallback.map((r) => `
+      <button type="button" class="gm-chip" onclick="switchPage('global')" aria-label="查看国际市场详情">
+        <span class="gm-chip-name">${escapeHtml(r.name || r.code || '—')}</span>
+        <span class="gm-chip-pct" style="color:${pctColor(r.change_pct)};">${pctText(r.change_pct)}</span>
+      </button>`).join('');
       return;
     }
     el.innerHTML = chips.map((r) => `

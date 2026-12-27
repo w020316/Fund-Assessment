@@ -158,51 +158,118 @@ def _get_state(request: Request) -> dict[str, Any]:
     return app_state
 
 
+def _has_user_positions_file() -> bool:
+    return _USER_POSITIONS_FILE.exists()
+
+
+async def _overview_from_user_positions() -> OverviewResponse:
+    enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
+    # R-08 B1-a:市值缺失(None)不计入求和(不当 0),并标记降级。
+    market_value = sum(p["market_value"] for p in enriched if p.get("market_value") is not None)
+    mv_missing = any(p.get("market_value") is None for p in enriched)
+    daily_pnl = 0.0
+    # 触发降级:1) 行情缺失(_change_pct/_prev_close 为 None) 2) 计算异常 3) 市值缺失。
+    daily_pnl_degraded = False
+    try:
+        for p in enriched:
+            change_pct = p.get("_change_pct")
+            prev_close = p.get("_prev_close")
+            if prev_close is not None and prev_close > 0 and change_pct is not None:
+                daily_pnl += p["quantity"] * prev_close * change_pct / 100.0
+            elif p.get("quantity", 0) > 0:
+                daily_pnl_degraded = True
+    except Exception as e:
+        logger.warning(f"calc daily_pnl for overview failed: {e}")
+        daily_pnl_degraded = True
+    available_cash = _load_user_cash()
+    total_assets = available_cash + market_value
+    daily_pnl_pct = round(daily_pnl / (total_assets - daily_pnl) * 100, 2) if (total_assets - daily_pnl) > 0 else 0.0
+    return OverviewResponse(
+        available_cash=available_cash,
+        total_assets=round(total_assets, 2),
+        market_value=round(market_value, 2),
+        daily_pnl=round(daily_pnl, 2),
+        daily_pnl_pct=daily_pnl_pct,
+        position_count=len(enriched),
+        risk_level="NORMAL",
+        risk_message="系统正常运行",
+        data_quality="degraded" if (daily_pnl_degraded or mv_missing) else "normal",
+    )
+
+
+async def _positions_from_user_positions() -> list[PositionItem]:
+    enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
+    return [
+        PositionItem(
+            symbol=p["symbol"], name=p["name"], quantity=p["quantity"],
+            available_quantity=p["available_quantity"], cost_price=p["cost_price"],
+            current_price=p["current_price"], market_value=p["market_value"],
+            profit=p["profit"], profit_pct=p["profit_pct"],
+            data_quality=p.get("data_quality", "normal"),
+        )
+        for p in enriched
+    ]
+
+
+async def _risk_from_user_positions() -> RiskResponse:
+    enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
+    # R-08 B1-a:市值/盈亏缺失(None)不计入求和(不当 0);缺失会低估回撤,message 注明。
+    market_value = sum(p["market_value"] for p in enriched if p.get("market_value") is not None)
+    daily_pnl = 0.0
+    try:
+        for p in enriched:
+            change_pct = p.get("_change_pct")
+            prev_close = p.get("_prev_close")
+            if prev_close is not None and prev_close > 0 and change_pct is not None:
+                daily_pnl += p["quantity"] * prev_close * change_pct / 100.0
+    except Exception as e:
+        logger.warning(f"calc daily_pnl for risk failed: {e}")
+    available_cash = _load_user_cash()
+    total_assets = available_cash + market_value
+    total_profit = sum(p["profit"] for p in enriched if p.get("profit") is not None)
+    profit_missing = any(p.get("profit") is None for p in enriched)
+    total_cost = sum(p.get("cost_price", 0) * p.get("quantity", 0) for p in enriched)
+    drawdown_pct = 0.0
+    if total_cost > 0 and total_profit < 0:
+        drawdown_pct = round(abs(total_profit) / total_cost * 100, 2)
+    daily_pnl_pct = round(daily_pnl / (total_assets - daily_pnl) * 100, 2) if (total_assets - daily_pnl) > 0 else 0.0
+    level = "NORMAL"
+    if drawdown_pct >= 15:
+        level = "CRITICAL"
+    elif drawdown_pct >= 10:
+        level = "DANGER"
+    elif drawdown_pct >= 5:
+        level = "WARNING"
+    message = "风控正常" if level == "NORMAL" else f"回撤 {drawdown_pct}%，需关注"
+    if profit_missing:
+        message += "（部分持仓行情缺失，盈亏/回撤可能低估）"
+    return RiskResponse(
+        level=level, total_assets=round(total_assets, 2),
+        peak_assets=round(total_assets, 2),
+        drawdown_pct=drawdown_pct, daily_pnl=round(daily_pnl, 2),
+        daily_pnl_pct=daily_pnl_pct, consecutive_stop_losses=0,
+        is_paused=False, pause_until=None, is_emergency_stopped=False,
+        no_new_positions=False, position_reduction=1.0,
+        message=message,
+    )
+
+
 @router.get("/overview", response_model=OverviewResponse, dependencies=[Depends(require_admin)])
 async def overview(request: Request):
     if not _HAS_CORE:
-        enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
-        # R-08 B1-a:市值缺失(None)不计入求和(不当 0),并标记降级。
-        market_value = sum(p["market_value"] for p in enriched if p.get("market_value") is not None)
-        mv_missing = any(p.get("market_value") is None for p in enriched)
-        daily_pnl = 0.0
-        # 触发降级:1) 行情缺失(_change_pct/_prev_close 为 None) 2) 计算异常 3) 市值缺失。
-        daily_pnl_degraded = False
-        try:
-            for p in enriched:
-                change_pct = p.get("_change_pct")
-                prev_close = p.get("_prev_close")
-                if prev_close is not None and prev_close > 0 and change_pct is not None:
-                    daily_pnl += p["quantity"] * prev_close * change_pct / 100.0
-                elif p.get("quantity", 0) > 0:
-                    daily_pnl_degraded = True
-        except Exception as e:
-            logger.warning(f"calc daily_pnl for overview failed: {e}")
-            daily_pnl_degraded = True
-        available_cash = _load_user_cash()
-        total_assets = available_cash + market_value
-        daily_pnl_pct = round(daily_pnl / (total_assets - daily_pnl) * 100, 2) if (total_assets - daily_pnl) > 0 else 0.0
-        return OverviewResponse(
-            available_cash=available_cash,
-            total_assets=round(total_assets, 2),
-            market_value=round(market_value, 2),
-            daily_pnl=round(daily_pnl, 2),
-            daily_pnl_pct=daily_pnl_pct,
-            position_count=len(enriched),
-            risk_level="NORMAL",
-            risk_message="系统正常运行",
-            data_quality="degraded" if (daily_pnl_degraded or mv_missing) else "normal",
-        )
+        return await _overview_from_user_positions()
     state = _get_state(request)
     broker = state.get("broker")
     risk_manager = state.get("risk_manager")
     if not broker or not risk_manager:
+        if _has_user_positions_file():
+            return await _overview_from_user_positions()
         enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
         market_value = sum(p["market_value"] for p in enriched if p.get("market_value") is not None)
         mv_missing = any(p.get("market_value") is None for p in enriched)
         return OverviewResponse(
-            available_cash=1_000_000.0,
-            total_assets=round(1_000_000.0 + market_value, 2),
+            available_cash=800_000.0,
+            total_assets=round(800_000.0 + market_value, 2),
             market_value=round(market_value, 2),
             daily_pnl=0.0,
             daily_pnl_pct=0.0,
@@ -216,6 +283,9 @@ async def overview(request: Request):
         asyncio.to_thread(broker.get_positions),
         asyncio.to_thread(risk_manager.get_risk_status),
     )
+    # 若模拟券商暂无成交持仓且用户已保存手工持仓，则以 user_positions.json 作为单一真源（Q-21）
+    if not positions and _has_user_positions_file():
+        return await _overview_from_user_positions()
     return OverviewResponse(
         available_cash=balance.available_cash,
         total_assets=balance.total_assets,
@@ -231,20 +301,12 @@ async def overview(request: Request):
 @router.get("/positions", response_model=list[PositionItem], dependencies=[Depends(require_admin)])
 async def positions(request: Request):
     if not _HAS_CORE:
-        enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
-        return [
-            PositionItem(
-                symbol=p["symbol"], name=p["name"], quantity=p["quantity"],
-                available_quantity=p["available_quantity"], cost_price=p["cost_price"],
-                current_price=p["current_price"], market_value=p["market_value"],
-                profit=p["profit"], profit_pct=p["profit_pct"],
-                data_quality=p.get("data_quality", "normal"),
-            )
-            for p in enriched
-        ]
+        return await _positions_from_user_positions()
     state = _get_state(request)
     broker = state["broker"]
     pos_list = await asyncio.to_thread(broker.get_positions)
+    if not pos_list and _has_user_positions_file():
+        return await _positions_from_user_positions()
     return [
         PositionItem(
             symbol=p.symbol, name=p.name, quantity=p.quantity,
@@ -286,47 +348,13 @@ async def trades(request: Request, limit: int = 20):
 @router.get("/risk", response_model=RiskResponse, dependencies=[Depends(require_admin)])
 async def risk(request: Request):
     if not _HAS_CORE:
-        enriched = await _enrich_positions_with_realtime([dict(p) for p in _load_user_positions()])
-        # R-08 B1-a:市值/盈亏缺失(None)不计入求和(不当 0);缺失会低估回撤,message 注明。
-        market_value = sum(p["market_value"] for p in enriched if p.get("market_value") is not None)
-        daily_pnl = 0.0
-        try:
-            for p in enriched:
-                change_pct = p.get("_change_pct")
-                prev_close = p.get("_prev_close")
-                if prev_close is not None and prev_close > 0 and change_pct is not None:
-                    daily_pnl += p["quantity"] * prev_close * change_pct / 100.0
-        except Exception as e:
-            logger.warning(f"calc daily_pnl for risk failed: {e}")
-        available_cash = _load_user_cash()
-        total_assets = available_cash + market_value
-        total_profit = sum(p["profit"] for p in enriched if p.get("profit") is not None)
-        profit_missing = any(p.get("profit") is None for p in enriched)
-        total_cost = sum(p.get("cost_price", 0) * p.get("quantity", 0) for p in enriched)
-        drawdown_pct = 0.0
-        if total_cost > 0 and total_profit < 0:
-            drawdown_pct = round(abs(total_profit) / total_cost * 100, 2)
-        daily_pnl_pct = round(daily_pnl / (total_assets - daily_pnl) * 100, 2) if (total_assets - daily_pnl) > 0 else 0.0
-        level = "NORMAL"
-        if drawdown_pct >= 15:
-            level = "CRITICAL"
-        elif drawdown_pct >= 10:
-            level = "DANGER"
-        elif drawdown_pct >= 5:
-            level = "WARNING"
-        message = "风控正常" if level == "NORMAL" else f"回撤 {drawdown_pct}%，需关注"
-        if profit_missing:
-            message += "（部分持仓行情缺失，盈亏/回撤可能低估）"
-        return RiskResponse(
-            level=level, total_assets=round(total_assets, 2),
-            peak_assets=round(total_assets, 2),
-            drawdown_pct=drawdown_pct, daily_pnl=round(daily_pnl, 2),
-            daily_pnl_pct=daily_pnl_pct, consecutive_stop_losses=0,
-            is_paused=False, pause_until=None, is_emergency_stopped=False,
-            no_new_positions=False, position_reduction=1.0,
-            message=message,
-        )
+        return await _risk_from_user_positions()
     state = _get_state(request)
+    broker = state.get("broker")
+    if broker is not None:
+        pos_list = await asyncio.to_thread(broker.get_positions)
+        if not pos_list and _has_user_positions_file():
+            return await _risk_from_user_positions()
     risk_manager = state["risk_manager"]
     status = await asyncio.to_thread(risk_manager.get_risk_status)
     return RiskResponse(

@@ -111,7 +111,9 @@
     const grid = Array.isArray(data.grid) ? data.grid : [];
     byId('gridInfo').textContent = `${data.stock_code} · ${data.start_date} ~ ${data.end_date} · ${grid.length} 个有效组合`;
     if (!grid.length) {
-      status('网格为空：未取得该区间的历史 K 线，或参数范围内没有有效组合。', 'error');
+      const reason = data.unavailable_reason || (result._meta && result._meta.unavailable_reason)
+        || '未取得该区间的历史 K 线，或参数范围内没有有效组合。';
+      status(`网格为空：${reason}`, 'error');
       return;
     }
 
@@ -235,7 +237,11 @@
       const body = await response.json().catch(() => null);
       if (!response.ok) {
         if (response.status === 401) throw new Error('鉴权失败：请填写管理令牌，或返回工作台检查管理鉴权设置。');
-        if (response.status === 429) throw new Error('计算请求过于频繁，请稍后重试（每分钟最多 3 次）。');
+        if (response.status === 429) {
+          const wait = Number(body?.detail?.retry_after_s) || 0;
+          const waitText = wait > 0 ? `约 ${Math.ceil(wait)} 秒后再试` : '请稍后重试';
+          throw new Error(`计算请求过于频繁，${waitText}（本接口每分钟最多 3 次；全站写操作合计每分钟最多 10 次）。`);
+        }
         if (response.status === 503 && /单飞|仍在进行/.test(body?.detail || '')) throw new Error(body.detail);
         let detail = body?.detail;
         if (Array.isArray(detail)) detail = detail.map((item) => `${item.loc?.slice(1).join('.') || '输入'}：${item.msg}`).join('；');
