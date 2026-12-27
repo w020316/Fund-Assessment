@@ -251,6 +251,11 @@ body.qf-shell .card-title{ margin-bottom:8px; font-size:13px; }
 > **⚠️ 写死这句话，防止下一轮有人按 17 页改**：
 > **`STAGE5_PAGE_MAP` 缺 `watchboard` / `risk` / `evolution` 是既有缺陷（不是本轮引入），本轮以 `QF_NAV` 兜住，不改映射。** 任何"按 `STAGE5_PAGE_MAP` 的 17 个键来枚举页面"的改法都是错的；`QF_NAV` 的真源是 **5 组 20 页**（§3.2），并用 DOM `.hud-subtab[data-page]` 校准。缺陷编号 `BUG-STAGE5-MAP-INCOMPLETE`（§16）。
 
+> **2026-12-27 更新（体验测试 P1-02，有意契约变更）**：`BUG-STAGE5-MAP-INCOMPLETE` 已修复——
+> `STAGE5_PAGE_MAP` 已补齐 `watchboard` / `risk` → `hud-holdings`、`evolution` → `hud-strategy`，共 **20 键**；
+> 包装器（`stage6-portfolio.js` / `evolution.js`）在自行激活页面后调用 `qfSetPageHash()` 同步地址栏 hash，
+> 刷新/分享不再丢页。`tests/test_frontend_shell_contract.py` 的 17 键断言已同步改为 20 键契约。
+
 ### 3.2 `QF_NAV` 静态常量（可直接落盘为 JS）
 
 ```js

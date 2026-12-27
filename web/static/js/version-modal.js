@@ -2,33 +2,52 @@
    - /api/health.version(commit 短哈希) 与 localStorage.qf_seen_version 比对,不一致自动弹出
    - 更新日志: /static/changelog.json(最新一条置顶,历史 <details> 折叠)
    - window.openVersionModal() 手动打开;ESC / 遮罩点击 / 「知道了」关闭并写入 seen
+   - 2026-12-27 P3-02：改为「关闭时才记为已读」（打开即置读会在用户未看完就吞掉提示）；
+     新增「不再提示此版本」（qf_skip_version），命中的版本不再自动弹窗，手动打开仍可查看；
+     同时补齐 role="dialog" / aria-modal 与打开时聚焦、关闭时焦点归还（C-13）。
    - /api/health 为轮询静默端点(api() 内置),失败不打扰用户、不自动弹窗 */
 (function () {
   'use strict';
 
   const SEEN_KEY = 'qf_seen_version';
+  const SKIP_KEY = 'qf_skip_version';
+  let _pendingVersion = '';
+  let _lastFocus = null;
 
   function esc(s) {
     if (typeof window.escapeHtml === 'function') return window.escapeHtml(s);
     return String(s == null ? '' : s); // 兜底:主脚本异常时不注入未经转义的富文本
   }
 
-  function readSeen() {
-    try { return localStorage.getItem(SEEN_KEY); } catch (e) { return null; }
+  function readStore(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
   }
 
-  function markSeen(v) {
-    try { localStorage.setItem(SEEN_KEY, v); } catch (e) { /* localStorage 禁用时忽略 */ }
+  function writeStore(key, v) {
+    try { localStorage.setItem(key, v); } catch (e) { /* localStorage 禁用时忽略 */ }
   }
+
+  function readSeen() { return readStore(SEEN_KEY); }
+  function markSeen(v) { if (v) writeStore(SEEN_KEY, v); }
+  function readSkip() { return readStore(SKIP_KEY); }
+  function skipVersion(v) { if (v) writeStore(SKIP_KEY, v); }
 
   function isOpen() {
     const m = document.getElementById('versionModal');
     return !!(m && m.style.display !== 'none' && m.style.display !== '');
   }
 
-  function close() {
+  /** 关闭弹窗；markRead=true 时把当前版本记为已读（用户点「知道了」/遮罩/ESC 都算看过）。 */
+  function close(markRead) {
     const m = document.getElementById('versionModal');
-    if (m) m.style.display = 'none';
+    if (!m) return;
+    if (markRead !== false && _pendingVersion && _pendingVersion !== 'unknown') markSeen(_pendingVersion);
+    m.style.display = 'none';
+    // 焦点归还到触发元素（无障碍：关闭后键盘用户不丢失位置）
+    if (_lastFocus && typeof _lastFocus.focus === 'function') {
+      try { _lastFocus.focus(); } catch (e) { /* 忽略 */ }
+    }
+    _lastFocus = null;
   }
 
   function render(version, entries) {
@@ -47,6 +66,7 @@
         <summary>${esc(e.version)} · ${esc(e.date || '')} ${esc(e.title || '')}</summary>
         <ul class="gm-ver-list">${(e.items || []).map(li).join('')}</ul>
       </details>`).join('');
+    const skipLabel = version ? `不再提示 ${esc(version)}` : '不再提示此版本';
     body.innerHTML = `
       <div class="gm-ver-latest">
         <div class="gm-ver-head">
@@ -56,14 +76,24 @@
         <ul class="gm-ver-list">${(latest.items || []).map(li).join('')}</ul>
       </div>
       ${rest ? `<div class="gm-ver-history"><div class="gm-ver-cap">历史版本</div>${rest}</div>` : ''}
-      <div style="margin-top:12px;text-align:right;">
-        <button type="button" class="btn btn-sm btn-primary" onclick="VersionModal.close()">知道了</button>
+      <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm btn-outline" id="versionSkipBtn">${skipLabel}</button>
+        <button type="button" class="btn btn-sm btn-primary" id="versionOkBtn">知道了</button>
       </div>`;
+    const ok = document.getElementById('versionOkBtn');
+    if (ok) ok.addEventListener('click', () => close(true));
+    const skip = document.getElementById('versionSkipBtn');
+    if (skip) skip.addEventListener('click', () => {
+      skipVersion(version || _pendingVersion);
+      close(true);
+      if (typeof showToast === 'function') showToast('该版本不再自动提示，可在「设置 → 版本与更新」手动查看', 'info');
+    });
   }
 
   async function open() {
     const m = document.getElementById('versionModal');
     if (!m) return;
+    _lastFocus = document.activeElement;
     m.style.display = 'flex';
     const body = document.getElementById('versionModalBody');
     if (body) body.innerHTML = '<div style="color:var(--text-muted);text-align:center;padding:20px 0;">加载中...</div>';
@@ -73,9 +103,12 @@
     ]);
     if (!isOpen()) return; // 等待期间用户已关闭,不覆盖无关内容
     const version = health && typeof health.version === 'string' ? health.version : '';
+    _pendingVersion = version;
     const entries = Array.isArray(log) ? log : [];
     render(version, entries);
-    if (version && version !== 'unknown') markSeen(version);
+    // 打开时不置已读：等用户点「知道了」/「不再提示」/ 关闭时才写 seen（P3-02）
+    const ok = document.getElementById('versionOkBtn');
+    if (ok) setTimeout(() => { try { ok.focus(); } catch (e) { /* 忽略 */ } }, 30);
   }
 
   async function autoCheck() {
@@ -85,13 +118,14 @@
     if (cur && version) cur.textContent = version;
     // 拿不到版本号(unknown/失败)不弹,避免每次访问都打扰
     if (!version || version === 'unknown') return;
+    if (readSkip() === version) return; // 用户选择不再提示该版本
     if (readSeen() !== version) open();
   }
 
   /* ESC 关闭(主脚本的 ESC 监听只覆盖存量三个 modal,不改动它,这里自行注册) */
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || !isOpen()) return;
-    close();
+    close(true);
     e.preventDefault();
   });
 
@@ -99,11 +133,11 @@
     const m = document.getElementById('versionModal');
     if (m) {
       // 遮罩点击关闭(只认遮罩本身,弹窗内部点击不冒泡误关)
-      m.addEventListener('click', (e) => { if (e.target === m) close(); });
+      m.addEventListener('click', (e) => { if (e.target === m) close(true); });
     }
     autoCheck();
   });
 
-  window.VersionModal = { open, close };
+  window.VersionModal = { open, close, skip: (v) => { skipVersion(v); close(true); } };
   window.openVersionModal = open;
 })();

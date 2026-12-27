@@ -201,7 +201,12 @@
     renderStep1Loading();
     const data = await api('/api/fund/positions');
     if (!data || !data.positions) {
-      renderBody('<div class="fw-receipt">持仓加载失败,请关闭后重试</div>');
+      // 2026-12-27 C-05：未配令牌时给鉴权引导（含「去设置」），不再只说"加载失败请重试"
+      if (!localStorage.getItem('admin_token') && typeof tokenGateHTML === 'function') {
+        renderBody(tokenGateHTML('持仓补录', { compact: true }));
+      } else {
+        renderBody('<div class="fw-receipt">持仓加载失败，请稍后重试或关闭后重开</div>');
+      }
       return;
     }
     state.draft = data.positions.map(function (p) {

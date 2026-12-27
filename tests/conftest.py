@@ -91,6 +91,22 @@ def _reset_scan_cooldown():
 
 
 @pytest.fixture(autouse=True)
+def _force_trading_day(monkeypatch, tmp_path):
+    """2026-12-27 P2-04：策略扫描在休市日（周末）会直接返回 non_trading_day 503，
+    不调用上游。存量扫描用例（超时/冷却/单飞）在周末运行时会因此命中休市分支而失败。
+    这里默认强制为交易日，休市分支由 test_scan_non_trading_day.py 显式覆盖。
+
+    同时把扫描快照目录隔离到 tmp_path，避免测试把快照写进真实 data/scan_snapshots。
+    """
+    monkeypatch.setenv("SCAN_SNAPSHOT_DIR", str(tmp_path / "scan_snapshots"))
+    try:
+        from web.routes import strategy as _strategy
+        monkeypatch.setattr(_strategy, "_is_trading_day", lambda *a, **k: True)
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
 def _clear_global_caches():
     """每个测试前清理全局缓存,避免测试间状态共享
 

@@ -1,8 +1,10 @@
-"""简化缠论结构分析：分型 / 笔 / 中枢 / MACD 面积背驰。
+"""简化缠论结构分析：分型 / 笔 / 线段 / 中枢 / 级别递归 / MACD 面积背驰。
 
 范围声明（必须如实展示给用户）：
-- 已实现：K 线包含关系处理 → 顶底分型 → 笔 → 中枢 → MACD 面积背驰 → 一/三类买卖点观察；
-- 未实现：线段、级别递归、走势类型分解、区间套；
+- 已实现：K 线包含关系处理 → 顶底分型 → 笔 → 线段（笔破坏法，至少 3 笔）→
+  笔级别中枢与线段级别中枢（级别递归）→ MACD 面积背驰 → 一/三类买卖点观察；
+- 未实现：走势类型分解（上涨/下跌/盘整的严格分类）、区间套、线段破坏的
+  特征序列缺口细分（当前用简化的笔破坏判定）；
 - 输出只描述结构，不预测收益、不构成买卖建议；数据不足时返回 None / 空列表，不补 0。
 """
 from __future__ import annotations
@@ -136,6 +138,84 @@ def _build_strokes(fractals: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return strokes
 
 
+def _build_segments(strokes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """由笔构建线段（简化笔破坏法，至少 3 笔）。
+
+    规则（如实声明为简化口径）：
+    - 线段方向与首笔一致，至少包含 3 笔（首尾同向）；
+    - 向上线段：出现向下笔跌破「前一同向笔的起点」即视为线段终结，终点取该高点；
+      向下线段对称（向上笔升破前一同向笔的起点）；
+    - 破坏发生时若线段不足 3 笔，则忽略该次破坏继续延伸（避免把噪音切成线段）；
+    - 末尾不足 3 笔的残余笔不构成线段，不输出。
+    """
+    segs: list[dict[str, Any]] = []
+    n = len(strokes)
+    i = 0
+    while i + 2 < n:
+        direction = strokes[i]["direction"]
+        start_idx = i
+        end_idx = i
+        # 逐笔推进：同向笔刷新终点，反向笔检查是否破坏
+        j = i + 1
+        while j < n:
+            s = strokes[j]
+            if s["direction"] == direction:
+                end_idx = j
+                j += 1
+                continue
+            # 反向笔：与前一同向笔（end_idx）的起点比较
+            anchor = strokes[end_idx]["start_price"]
+            broke = (s["end_price"] < anchor) if direction == "up" else (s["end_price"] > anchor)
+            if broke and (end_idx - start_idx) >= 2:
+                break
+            # 未破坏或线段不足 3 笔：反向笔只是线段内部回抽，继续看后续笔
+            j += 1
+        # 线段至少 3 笔才成立
+        if end_idx - start_idx >= 2:
+            span = strokes[start_idx:end_idx + 1]
+            highs = [max(x["start_price"], x["end_price"]) for x in span]
+            lows = [min(x["start_price"], x["end_price"]) for x in span]
+            segs.append({
+                "direction": direction,
+                "start_date": span[0]["start_date"],
+                "end_date": span[-1]["end_date"],
+                "start_price": span[0]["start_price"],
+                "end_price": span[-1]["end_price"],
+                "high": round(max(highs), 3),
+                "low": round(min(lows), 3),
+                "stroke_count": len(span),
+                "start_idx": start_idx,
+                "end_idx": end_idx,
+            })
+            i = end_idx + 1
+        else:
+            # 当前起点无法构成线段，前移一笔重新尝试
+            i += 1
+    return segs
+
+
+def _build_levels(strokes: list[dict[str, Any]],
+                  segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """级别递归：笔 → 笔级别中枢；线段 → 线段级别中枢（第二层）。
+
+    返回的每一层结构相同，便于前端按层渲染；中枢数量为 0 时如实返回空列表。
+    """
+    levels: list[dict[str, Any]] = [{
+        "level": "笔",
+        "unit": "笔",
+        "count": len(strokes),
+        "pivots": _build_pivots(strokes),
+    }]
+    if segments:
+        levels.append({
+            "level": "线段",
+            "unit": "线段",
+            "count": len(segments),
+            "pivots": _build_pivots(segments),
+        })
+    return levels
+
+
 def _build_pivots(strokes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """三笔重叠构成中枢；后续笔仍与区间重叠则延伸。"""
     pivots: list[dict[str, Any]] = []
@@ -232,11 +312,14 @@ def analyze_chanlun(rows: Any, code: str = "", period: str = "daily") -> dict[st
     base = {
         "code": str(code or ""),
         "period": str(period or "daily"),
-        "note": "简化缠论：含分型/笔/中枢/MACD 面积背驰，未实现线段与级别递归；仅供结构参考，不构成买卖建议。",
+        "note": "简化缠论：含分型/笔/线段/中枢/MACD 面积背驰，并做笔→线段两级递归；"
+                "未实现走势类型分解与区间套；仅供结构参考，不构成买卖建议。",
         "bars": bars[-160:],
         "fractals": [],
         "strokes": [],
+        "segments": [],
         "pivots": [],
+        "levels": [],
         "divergence": None,
         "signals": [],
         "summary": None,
@@ -249,7 +332,9 @@ def analyze_chanlun(rows: Any, code: str = "", period: str = "daily") -> dict[st
     merged = _merge_inclusion(bars)
     fractals = _find_fractals(merged)
     strokes = _build_strokes(fractals)
+    segments = _build_segments(strokes)
     pivots = _build_pivots(strokes)
+    levels = _build_levels(strokes, segments)
 
     closes = pd.Series([b["close"] for b in bars])
     macd_df = macd(closes)
@@ -265,6 +350,15 @@ def analyze_chanlun(rows: Any, code: str = "", period: str = "daily") -> dict[st
             "start_price": round(s["start_price"], 3),
             "end_price": round(s["end_price"], 3),
         }
+    if segments:
+        seg = segments[-1]
+        summary["last_segment"] = {
+            "direction": seg["direction"],
+            "start_date": seg["start_date"], "end_date": seg["end_date"],
+            "start_price": round(seg["start_price"], 3),
+            "end_price": round(seg["end_price"], 3),
+            "stroke_count": seg["stroke_count"],
+        }
     if pivots:
         p = pivots[-1]
         close = bars[-1]["close"]
@@ -274,6 +368,11 @@ def analyze_chanlun(rows: Any, code: str = "", period: str = "daily") -> dict[st
             "start_date": p["start_date"], "end_date": p["end_date"],
             "position": pos,
         }
+    # 级别递归摘要：笔级别中枢数 / 线段级别中枢数（没有就如实写 0）
+    summary["levels"] = [
+        {"level": lv["level"], "count": lv["count"], "pivots": len(lv["pivots"])}
+        for lv in levels
+    ]
     summary["divergence"] = divergence["text"] if divergence else "未识别到同向笔背驰"
 
     base.update({
@@ -281,7 +380,9 @@ def analyze_chanlun(rows: Any, code: str = "", period: str = "daily") -> dict[st
         "merged_count": len(merged),
         "fractals": fractals,
         "strokes": strokes,
+        "segments": segments,
         "pivots": pivots,
+        "levels": levels,
         "divergence": divergence,
         "signals": signals,
         "summary": summary,

@@ -9,6 +9,18 @@
 <meta name="theme-color" content="#04070E">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2322e3ff'/%3E%3Ctext x='16' y='21.5' font-family='Arial,sans-serif' font-size='13' font-weight='700' fill='%2304070e' text-anchor='middle'%3EQF%3C/text%3E%3C/svg%3E">
 <title>QuantFlow Pro 基金投资决策辅助</title>
+<!-- 2026-12-27 P3-03：首帧前应用主题/字号偏好（避免浅色主题闪烁） -->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('qf_theme') || 'dark';
+    if (t === 'auto') t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+    if (t === 'light') document.documentElement.setAttribute('data-theme', 'light');
+    var fs = localStorage.getItem('qf_fontsize') || 'normal';
+    if (fs === 'large' || fs === 'xlarge') document.documentElement.setAttribute('data-fontsize', fs);
+  } catch (e) { /* 隐私模式忽略 */ }
+})();
+</script>
 <style>
 /* ========== 全局变量与重置 ========== */
 :root {
@@ -114,6 +126,7 @@ body {
   animation: pulse-dot var(--duration-loop) infinite;
 }
 .status-dot.connected { background:var(--color-down); }
+.status-dot.degraded { background:var(--color-warning); box-shadow:0 0 6px var(--color-warning); }
 .status-dot.disconnected { background:var(--color-up); animation: none; }
 @keyframes pulse-dot {
   0%,100% { opacity:1; }
@@ -1035,6 +1048,8 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
 <link rel="stylesheet" href="/static/css/terminal-ui.css?v=20261122q">
 <!-- ===== STAGE8: shell ===== 终端化骨架层(必须排在 terminal-ui.css 之后;全部规则挂 body.qf-shell,
      移除该类即回滚;?shell=off 时 qf-shell.js 直接 return,外观与线上一致) -->
+<!-- 2026-12-27 P3-03：主题/字号覆盖层（只覆盖 token，须排在 qf-shell.css 之前以保持「骨架层最后加载」契约） -->
+<link rel="stylesheet" href="/static/css/theme.css?v=20261227a">
 <link rel="stylesheet" href="/static/css/qf-shell.css?v=20261122a">
 <!-- 性能优化:lightweight-charts 改为懒加载(仅在用户点击"走势"时加载),避免阻塞首屏 -->
 <link rel="preconnect" href="https://unpkg.com" crossorigin>
@@ -1503,7 +1518,10 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
         <div class="card mb-16">
           <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <span>今日推荐(信号驱动, 标的可追溯)</span>
-            <button class="btn btn-sm btn-primary" style="min-height:36px;" onclick="RecommendPage.load()">刷新</button>
+            <span style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-sm btn-outline" style="min-height:36px;" onclick="PredictionPage.generateRecommendations(this)">手动生成今日推荐</button>
+              <button class="btn btn-sm btn-primary" style="min-height:36px;" onclick="RecommendPage.load()">刷新</button>
+            </span>
           </div>
           <div id="predRecommendBody">
             <div class="pred-empty">切换到本页自动加载今日推荐</div>
@@ -1604,7 +1622,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
         <div class="card mb-16" id="stockSearchCard" role="region" aria-labelledby="stockSearchTitle">
           <div class="card-title" id="stockSearchTitle">股票检索</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input class="input" id="stockSearchInput" placeholder="输入代码或名称，如 600519 / 贵州茅台" style="flex:1;min-width:200px;" onkeydown="if(event.key==='Enter')searchStocks()" aria-label="搜索股票代码或名称">
+            <input class="input" id="stockSearchInput" maxlength="50" placeholder="输入代码或名称，如 600519 / 贵州茅台" style="flex:1;min-width:200px;" onkeydown="if(event.key==='Enter')searchStocks()" aria-label="搜索股票代码或名称">
             <button class="btn btn-primary" onclick="searchStocks()">搜索</button>
           </div>
           <div id="stockSearchResults" style="margin-top:8px;"></div>
@@ -1802,7 +1820,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
 
         <div class="card">
           <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span>交易日志 / 纪律归因</span>
+            <span>交易日志 / 纪律归因 <span style="font-size:11px;font-weight:400;color:var(--text-muted);">服务端存储 · 需管理员 Token（与本页上方「复盘笔记」仅存本机互不影响）</span></span>
             <span id="journalStats" style="font-size:12px;color:var(--text-muted);">—</span>
           </div>
           <div class="grid-2 mb-16">
@@ -2116,7 +2134,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
         <div class="card mb-16">
           <div class="card-title">一句话调度 AI 投研团队</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <input class="input" id="dispatchQuery" style="flex:1;min-width:240px;" placeholder="例如:帮我复盘今天大盘 / 600519 值不值得买 / 我的基金要不要加仓" onkeydown="if(event.key==='Enter')ReviewDesk.runDispatch(this)" aria-label="调度指令输入">
+            <input class="input" id="dispatchQuery" maxlength="200" style="flex:1;min-width:240px;" placeholder="例如:帮我复盘今天大盘 / 600519 值不值得买 / 我的基金要不要加仓" onkeydown="if(event.key==='Enter')ReviewDesk.runDispatch(this)" aria-label="调度指令输入">
             <button class="btn btn-primary" onclick="ReviewDesk.runDispatch(this)">生成调度方案</button>
           </div>
           <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;" id="dispatchExamples"></div>
@@ -2216,7 +2234,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
               <button class="btn btn-sm btn-primary" type="button" id="clLoadBtn" onclick="Chanlun.load(true)">分析结构</button>
             </span>
           </div>
-          <div id="clBody"><div class="cl-empty">输入代码后点击「分析结构」；当前实现分型 / 笔 / 中枢 / MACD 面积背驰，未实现线段与级别递归。</div></div>
+          <div id="clBody"><div class="cl-empty">输入代码后点击「分析结构」；当前实现分型 / 笔 / 线段（笔破坏法）/ 笔与线段两级中枢 / MACD 面积背驰；未实现走势类型分解与区间套。</div></div>
         </div>
 
         <!-- 多信号扫描（规则引擎）：每条信号可解释，strength 是规则权重而不是概率 -->
@@ -2264,6 +2282,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
         <!-- 扫描结果 -->
         <div class="card mb-16" id="scanResultCard" style="display:none;">
           <div class="card-title">扫描结果</div>
+          <div id="scanSnapshotNote" style="display:none;margin-bottom:8px;padding:8px 12px;border-radius:8px;background:rgba(245,165,36,0.10);border:1px solid var(--color-warning);font-size:12px;color:var(--color-warning);line-height:1.6;"></div>
           <div class="table-wrap" tabindex="0" style="max-height:300px;overflow-y:auto;">
             <table>
               <thead><tr><th>代码</th><th>名称</th><th>价格</th><th>涨跌幅</th><th>成交额</th><th>信号</th></tr></thead>
@@ -2582,7 +2601,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
           <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
             <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">智能检索(Tavily + LLM 总结)</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <input class="input" id="newsSearchInput" placeholder="输入关键词（如 白酒板块、降准、新能源补贴）" style="flex:1;min-width:200px;" onkeydown="if(event.key==='Enter')newsAiSearch()" aria-label="新闻搜索关键词">
+              <input class="input" id="newsSearchInput" maxlength="500" placeholder="输入关键词（如 白酒板块、降准、新能源补贴）" style="flex:1;min-width:200px;" onkeydown="if(event.key==='Enter')newsAiSearch()" aria-label="新闻搜索关键词">
               <button class="btn btn-primary" onclick="newsAiSearch()">检索</button>
             </div>
             <div id="newsSearchBody" style="margin-top:8px;"></div>
@@ -2743,7 +2762,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
         </div>
       </div>
 
-      <div id="holdingsModal" class="modal-mask" style="display:none;">
+      <div id="holdingsModal" class="modal-mask" role="dialog" aria-modal="true" style="display:none;">
         <div class="modal-box" style="max-width:900px;">
           <div class="modal-header">
             <span id="holdingsModalTitle">基金重仓股分析</span>
@@ -2755,7 +2774,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
       </div>
 
       <!-- 上传持仓识别弹窗 -->
-      <div id="uploadModal" class="modal-mask" style="display:none;">
+      <div id="uploadModal" class="modal-mask" role="dialog" aria-modal="true" style="display:none;">
         <div class="modal-box" style="max-width:600px;">
           <div class="modal-header">
             <span>上传持仓识别</span>
@@ -2778,7 +2797,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
       </div>
 
       <!-- P1-5 多智能体分析弹窗 -->
-      <div id="multiAgentModal" class="modal-mask" style="display:none;">
+      <div id="multiAgentModal" class="modal-mask" role="dialog" aria-modal="true" style="display:none;">
         <div class="modal-box" style="max-width:1000px;">
           <div class="modal-header">
             <span id="multiAgentModalTitle">基金多智能体分析</span>
@@ -2789,7 +2808,7 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
       </div>
 
       <!-- ===== STAGE7: version-modal ===== 版本更新弹窗(内容由 version-modal.js 渲染;ESC/遮罩/按钮关闭) -->
-      <div id="versionModal" class="modal-mask" style="display:none;">
+      <div id="versionModal" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="versionModalTitle" style="display:none;">
         <div class="modal-box" style="max-width:640px;">
           <div class="modal-header">
             <span id="versionModalTitle">版本更新</span>
@@ -3056,13 +3075,13 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
           <div class="card">
             <div class="card-title"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/></svg> 基础配置</div>
             <div id="configForm"></div>
-            <button class="btn btn-primary mt-16" onclick="saveConfig()" style="width:100%;">保存配置</button>
+            <button class="btn btn-primary mt-16" id="saveConfigBtn" onclick="saveConfig()" style="width:100%;">保存配置</button>
           </div>
           <!-- 风控参数 -->
           <div class="card">
             <div class="card-title"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg> 风控参数</div>
             <div id="riskParams"></div>
-            <button class="btn btn-primary mt-16" onclick="saveRiskParams()" style="width:100%;">保存参数</button>
+            <button class="btn btn-primary mt-16" id="saveRiskParamsBtn" onclick="saveRiskParams()" style="width:100%;">保存参数</button>
           </div>
         </div>
 
@@ -3130,6 +3149,30 @@ a:focus-visible, button:focus-visible, [role="button"]:focus-visible,
           <div class="card-title"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 17h.01"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/></svg> 使用指引</div>
           <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">首次使用指引共 4 步，可随时重新查看；进度与"不再提示"只记在本机浏览器。</div>
           <button class="btn btn-sm btn-outline" id="onboardingReopen" type="button">重新查看首次使用指引</button>
+        </div>
+
+        <!-- ===== 2026-12-27 P3-03: 外观（主题 / 字号） ===== -->
+        <div class="card mt-16" id="appearanceCard" role="region" aria-labelledby="appearanceTitle">
+          <div class="card-title" id="appearanceTitle"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.9 4.9 1.4 1.4"/><path d="m17.7 17.7 1.4 1.4"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.3 17.7-1.4 1.4"/><path d="m19.1 4.9-1.4 1.4"/></svg> 外观（主题与字号）</div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;">
+            <div class="form-group" style="margin-bottom:0;min-width:180px;">
+              <label for="themeSelect" class="form-label">主题</label>
+              <select class="select" id="themeSelect" onchange="applyAppearanceFromUI()">
+                <option value="dark">深色（默认）</option>
+                <option value="light">浅色</option>
+                <option value="auto">跟随系统</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin-bottom:0;min-width:160px;">
+              <label for="fontSizeSelect" class="form-label">字号</label>
+              <select class="select" id="fontSizeSelect" onchange="applyAppearanceFromUI()">
+                <option value="normal">标准</option>
+                <option value="large">大（+10%）</option>
+                <option value="xlarge">特大（+20%）</option>
+              </select>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);line-height:1.6;max-width:360px;">偏好仅保存在本机浏览器；浅色主题下红涨绿跌语义不变。键盘/触屏用户无需额外操作，切换即时生效。</div>
+          </div>
         </div>
 
         <!-- ===== STAGE7: version-modal ===== 版本与更新(当前 commit 短哈希 + 更新日志弹窗) -->
@@ -3345,7 +3388,7 @@ function _friendlyApiError(status, err) {
   const readable = /[\u4e00-\u9fff]/.test(detail) ? detail : '';
   const isTimeout = err && err.name === 'AbortError';
   if (isTimeout) {
-    return { title: '请求超时', message: '服务响应时间过长,已停止等待。可以点"重试"重新发起。' };
+    return { title: '请求超时', message: '服务响应时间过长（已自动重试 1 次，常见于服务冷启动）。可稍后点"重试"重新发起。' };
   }
   if (!status) {
     return { title: '网络连接失败', message: '无法连接服务器,请检查网络后重试。' };
@@ -3379,6 +3422,22 @@ function _friendlyApiError(status, err) {
   }
   if (status === 429) {
     return { title: '请求过于频繁', message: '已触发频率限制,请稍候片刻再试。' };
+  }
+  if (status === 422) {
+    return { title: '输入不符合要求', message: readable || '请检查输入内容后重试。' };
+  }
+  /* 2026-12-27 P2-04：休市与冷却要给出可行动信息，不能一律「请稍后重试」诱导反复点击 */
+  if (err && err.nonTradingDay) {
+    return {
+      title: '今日休市，暂无当日数据',
+      message: readable || '当前为非交易日，扫描类功能暂无当日数据；下一交易日 09:30 开盘后再试。'
+    };
+  }
+  if (err && err.retryAfter > 0) {
+    return {
+      title: '数据源冷却中',
+      message: readable || `上游刚发生超时，约 ${Math.ceil(err.retryAfter)} 秒后可重试。`
+    };
   }
   if (status >= 500) {
     return {
@@ -3578,6 +3637,14 @@ const API_TIMEOUT_MS = (url) => {
   if (url.startsWith('/api/portfolio/risk') || url.startsWith('/api/portfolio/attribution')
       || url.startsWith('/api/portfolio/diversification')) return 30000; // 多基金历史净值聚合,冷启动需拉多源
   if (url.startsWith('/api/strategy/scan/')) return 25000; // 后端扫描上限 15s, 留余量以接收明确的 503 原因
+  // 2026-12-27 P2-05：线上实测慢接口分档（原默认 15s，冷启动易被前端先 abort）
+  if (url.startsWith('/api/market/heatmap')) return 30000;          // 实测 16.1s
+  if (url.startsWith('/api/market/search')) return 25000;           // 实测 15.6s
+  if (url.startsWith('/api/market/status')) return 20000;           // 实测 12.2s
+  if (url.startsWith('/api/market/ddx_streak')) return 25000;       // 实测 10.5s
+  if (url.startsWith('/api/market/research_reports')) return 25000; // 实测 8.1s
+  if (url.startsWith('/api/market/northbound')) return 20000;       // 实测 7.6s
+  if (url.startsWith('/api/prediction/accuracy')) return 25000;     // 实测 8.3s
   return 15000; // 默认 15s
 };
 
@@ -3615,13 +3682,43 @@ async function apiCached(url, cacheKey, ttl = 60) {
   return data;
 }
 
+/** 422 参数校验错误（FastAPI/Pydantic 的 detail 是数组且为英文）→ 中文可读文案。
+ *  2026-12-27 P2-02：此前 detail 是数组时解析出空串，最终退化为「请稍后重试」，
+ *  用户不知道是输入超长/格式不对，重试永远不会成功。 */
+function _humanizeValidationDetail(rawDetail) {
+  if (!Array.isArray(rawDetail) || !rawDetail.length) {
+    return { detail: '输入内容不符合要求，请检查后重试。', code: 'VALIDATION_ERROR' };
+  }
+  const first = rawDetail[0] || {};
+  const loc = Array.isArray(first.loc) ? first.loc[first.loc.length - 1] : '';
+  const msg = String(first.msg || '');
+  const field = loc ? `（${loc}）` : '';
+  let m = msg.match(/at most (\d+) characters?/i);
+  if (m) return { detail: `输入内容过长：最多 ${m[1]} 个字符${field}`, code: 'VALIDATION_ERROR' };
+  m = msg.match(/at least (\d+) characters?/i);
+  if (m) return { detail: `输入内容过短：至少需要 ${m[1]} 个字符${field}`, code: 'VALIDATION_ERROR' };
+  if (/field required/i.test(msg)) return { detail: `缺少必填项${field}`, code: 'VALIDATION_ERROR' };
+  if (/string should match pattern/i.test(msg)) return { detail: `格式不正确${field}，请检查后重试`, code: 'VALIDATION_ERROR' };
+  if (/valid integer|valid float|valid number|valid string/i.test(msg)) {
+    return { detail: `取值类型不正确${field}`, code: 'VALIDATION_ERROR' };
+  }
+  if (/greater than|less than|equal to/i.test(msg)) return { detail: `取值超出允许范围${field}`, code: 'VALIDATION_ERROR' };
+  return { detail: `参数校验未通过${field}，请检查输入后重试`, code: 'VALIDATION_ERROR' };
+}
+
 async function api(url, options={}) {
   // P2-3 修复(2026-07-30):支持外部传入 signal 以便主动取消上传。
   // 外部 signal 触发 abort 时,内部 timeout timer 仍会清理;两者任一触发均中止请求。
   const externalSignal = options.signal;
   const controller = new AbortController();
-  const timeoutMs = API_TIMEOUT_MS(url);
+  // 2026-12-27 P2-05：超时自动重试时可用 _timeoutMs 放宽本次预算
+  const timeoutMs = Number(options._timeoutMs) > 0 ? Number(options._timeoutMs) : API_TIMEOUT_MS(url);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const isGet = !options.method || String(options.method).toUpperCase() === 'GET';
+  // 2026-12-27 P1-04：调用方需要自己区分错误分支（如检索页的"故障≠无匹配"）时传 throwOnError:true，
+  // api() 会抛出带 status/detail/code 的 Error，而不是吞掉异常返回 null。
+  const throwOnError = options.throwOnError === true;
+  let adminToken = null;
   // 外部取消 → 同步 abort 内部 controller
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
@@ -3632,35 +3729,63 @@ async function api(url, options={}) {
     // FormData 上传时不能预设 Content-Type,由浏览器自动设 multipart boundary
     const isFormData = options.body instanceof FormData;
     const headers = isFormData ? {} : {'Content-Type':'application/json'};
-    const adminToken = localStorage.getItem('admin_token');
+    adminToken = localStorage.getItem('admin_token');
     if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+    // 2026-12-27：支持调用方附加请求头（如 webhook 扫描的 X-Api-Key），与自动注入的鉴权头合并
+    if (options.headers && typeof options.headers === 'object') {
+      Object.keys(options.headers).forEach((k) => { headers[k] = options.headers[k]; });
+    }
     // 移除外部 signal,改用内部 controller.signal(避免 fetch 报错 "signal already used")
     const opts = { ...options };
     delete opts.signal;
+    delete opts.throwOnError;
+    delete opts._retried;
+    delete opts._timeoutMs;
+    delete opts.noRetry;
+    delete opts.headers;
     const resp = await fetch(url, {
       headers,
       signal: controller.signal,
       ...opts
     });
     if (!resp.ok) {
-      // 读取后端结构化错误(detail 可能是字符串或 {code,message}),供错误卡展示可读原因
+      // 读取后端结构化错误(detail 可能是字符串 / 数组 / {code,message}),供错误卡展示可读原因
       let detail = '', code = '';
+      let retryAfter = 0, nonTradingDay = false, retryable = false;
       try {
         const body = await resp.json();
         const d = body && body.detail;
         if (typeof d === 'string') detail = d;
-        else if (d && typeof d === 'object') {
+        else if (Array.isArray(d)) {
+          const h = _humanizeValidationDetail(d);
+          detail = h.detail; code = h.code;
+        } else if (d && typeof d === 'object') {
           detail = d.message || d.reason || '';
           code = d.code || d.error_code || '';
+          retryAfter = Number(d.retry_after_s) || 0;
+          nonTradingDay = d.non_trading_day === true;
+          retryable = d.retryable === true;
         }
       } catch (_) { /* 非 JSON 错误体,忽略 */ }
       const err = new Error(detail || ('HTTP ' + resp.status));
       err.status = resp.status;
       err.detail = detail;
       err.code = code;
+      err.retryAfter = retryAfter;
+      err.nonTradingDay = nonTradingDay;
+      err.retryable = retryable;
       throw err;
     }
     const data = await resp.json();
+    // 2026-12-27 M-03：扫描快照回放标记（休市日返回最近交易日快照，后端用响应头标注）
+    try {
+      const snapDate = resp.headers && resp.headers.get('X-Scan-Snapshot-Date');
+      if (snapDate) {
+        const meta = { snapshotDate: snapDate, stale: resp.headers.get('X-Scan-Snapshot-Stale') === '1' };
+        if (Array.isArray(data)) Object.defineProperty(data, '_scanMeta', { value: meta, enumerable: false, configurable: true });
+        else if (data && typeof data === 'object') data._scanMeta = meta;
+      }
+    } catch (_) { /* 头不可读时忽略 */ }
     // FastAPI返回list时可能包装为{value:[...], Count:N}，需要解包
     if (data && !Array.isArray(data) && data.value && Array.isArray(data.value)) {
       hideApiErrorIfSame(url);
@@ -3670,10 +3795,34 @@ async function api(url, options={}) {
     return data;
   } catch(e) {
     const isAbort = e.name === 'AbortError';
-    console.error('API Error:', url, e);
+    const userCancelled = !!(externalSignal && externalSignal.aborted);
+    const timedOut = isAbort && !userCancelled;
+    // 2026-12-27 P2-05：GET 超时（多为 Render 冷启动）自动退避重试一次，并放宽 1.5 倍超时；
+    // 外部主动取消（如切页 abort）不重试；POST 非幂等不重试，避免重复下单/重复落库。
+    if (timedOut && isGet && !options._retried && !options.noRetry) {
+      if (console.debug) console.debug('API Timeout, retrying once:', url);
+      await new Promise((r) => setTimeout(r, 800));
+      return api(url, Object.assign({}, options, {
+        _retried: true,
+        _timeoutMs: Math.round(API_TIMEOUT_MS(url) * 1.5),
+      }));
+    }
+    // 2026-12-27 P2-03：主动取消/超时属预期路径，降为 debug，不再刷 console.error 堆栈
+    const logFn = isAbort ? (console.debug || console.log) : console.error;
+    if (logFn) logFn.call(console, 'API Error:', url, e);
+    if (throwOnError) {
+      if (typeof e.status !== 'number') e.status = 0;
+      throw e;
+    }
     // 静默端点(轮询/自动刷新)不打扰用户,仅记录
     const isPolling = url.includes('_realtime') || url.includes('/api/health');
     if (isPolling) {
+      hideApiErrorIfSame(url);
+      return null;
+    }
+    // 2026-12-27 P1-03：未配置令牌时的只读自动加载 401 不弹阻断式错误卡——
+    // 页面自身已有 tokenGateHTML / 顶部横幅引导，全局卡只会跨页残留并遮挡按钮。
+    if (e.status === 401 && isGet && !adminToken) {
       hideApiErrorIfSame(url);
       return null;
     }
@@ -3701,7 +3850,10 @@ function hideApiErrorIfSame(url) {
 // 按钮loading态管理(防止重复提交)
 const _loadingButtons = new WeakSet();
 function withLoading(btn, asyncFn) {
-  if (!btn || _loadingButtons.has(btn)) return Promise.resolve(null);
+  // 无按钮可挂 loading 态时也照常执行（原实现直接返回 null，回调根本不跑）
+  if (!btn) return Promise.resolve().then(asyncFn);
+  // 同一按钮已有请求在飞：防重复提交
+  if (_loadingButtons.has(btn)) return Promise.resolve(null);
   _loadingButtons.add(btn);
   const orig = btn.innerHTML;
   const origDisabled = btn.disabled;
@@ -3710,13 +3862,19 @@ function withLoading(btn, asyncFn) {
   btn.style.cursor = 'not-allowed';
   // 加载指示器(文字+脉冲圆点)
   btn.innerHTML = '<span style="display:inline-flex;align-items:center;gap:8px;"><span style="width:6px;height:6px;border-radius:50%;background:currentColor;animation: pulse-dot var(--duration-loop) infinite;"></span>处理中...</span>';
-  return Promise.resolve(asyncFn()).then(() => {
+  /* 2026-12-27 P0-01 修复：原实现 `.then(() => {...})` 丢弃了 asyncFn 的返回值，
+     恒解析为 undefined，导致「校验三问 / 生成调度方案 / 记录日志」三处调用方
+     `const resp = await withLoading(btn, run)` 永远拿到 undefined 而判失败（接口其实 200）。
+     这里把结果原样透传；同时用 Promise.resolve().then(asyncFn) 兜住同步抛错，
+     避免 asyncFn 同步 throw 时 finally 不执行、按钮永久停在「处理中」。 */
+  return Promise.resolve().then(asyncFn).then((res) => {
     /* ===== STAGE5: motion (R3) ===== signature 微交互：主操作成功时刻
        播一次 1.0→1.02→1.0 强调(250ms emphasis)；类由 animationend 移除 */
     if (btn.classList.contains('btn-primary')) {
       btn.classList.add('qf-emphasis');
       btn.addEventListener('animationend', () => btn.classList.remove('qf-emphasis'), { once: true });
     }
+    return res;
   }).finally(() => {
     btn.innerHTML = orig;
     btn.disabled = origDisabled;
@@ -3807,6 +3965,11 @@ function switchPage(name) {
     dispatch: { parent: 'hud-strategy' },
     monitor:  { parent: 'hud-monitor' },
     config:   { parent: 'hud-settings' },
+    // ===== 2026-12-27 P1-02 ===== 三页此前漏在映射表外：父容器不保活、子标签不高亮、
+    // 深链刷新丢失当前页。补齐后由各包装器（stage6-portfolio.js / evolution.js）负责 hash 同步。
+    watchboard: { parent: 'hud-holdings' },
+    risk:       { parent: 'hud-holdings' },
+    evolution:  { parent: 'hud-strategy' },
   };
   // 一级聚合容器 id 翻译为其默认子页(容器本身只承载二级 tab 栏)
   const STAGE5_GROUP_DEFAULT = {
@@ -3817,6 +3980,10 @@ function switchPage(name) {
     'hud-settings': 'config',
   };
   if (STAGE5_GROUP_DEFAULT[name]) name = STAGE5_GROUP_DEFAULT[name];
+
+  /* 2026-12-27 P1-03：全局错误卡属于上一页的上下文，切页即清除，
+     避免 401/超时卡跨页残留并遮挡新页面按钮点击。 */
+  if (typeof hideApiError === 'function') hideApiError();
 
   /* ===== STAGE6: onboarding ===== 用户实际访问到对应页面即视为完成该引导步骤
      (不依赖"点引导按钮"这一条路径,避免已完成却仍显示未完成) */
@@ -3895,9 +4062,19 @@ function switchPage(name) {
   refreshTokenBanner();
   /* ===== STAGE7: workbench ===== 深链：刷新/分享保持在当前子页。
      replaceState 不新增历史记录，不与浏览器返回键互相抢占。 */
+  qfSetPageHash(name);
+}
+
+/** 把当前子页写进地址栏 hash（不新增历史记录）。
+ *  2026-12-27 P1-02：抽成全局函数，供 stage6-portfolio.js / evolution.js 的
+ *  switchPage 包装器在自行激活页面后调用，否则这三页点击后 hash 不变、刷新即丢页。 */
+function qfSetPageHash(name) {
   try {
+    if (!name) return;
     const hash = '#' + name;
     if (window.location.hash !== hash) window.history.replaceState(null, '', hash);
+    // 供独立工具页的顶部导航高亮「上次所在页面」（M-07）
+    localStorage.setItem('qfn.lastPage', name);
   } catch (e) { /* 非 http(s) 环境忽略 */ }
 }
 
@@ -4383,13 +4560,20 @@ const ReviewDesk = {
   },
 
   async loadJournal() {
-    const resp = await api('/api/review/journal?limit=100');
     const body = document.getElementById('journalBody');
     const statsEl = document.getElementById('journalStats');
+    // 2026-12-27 P2-06：交易日志是服务端鉴权功能，未配令牌时直接渲染页内鉴权引导，
+    // 不再发起必然 401 的请求（此前会触发全局错误卡，让用户误以为同页「复盘笔记」也不可用）。
+    if (!localStorage.getItem('admin_token')) {
+      if (body) body.innerHTML = '<tr><td colspan="7">' + tokenGateHTML('交易日志（服务端）', { compact: true }) + '</td></tr>';
+      if (statsEl) statsEl.textContent = '服务端日志需管理员 Token';
+      return;
+    }
+    const resp = await api('/api/review/journal?limit=100');
     const d = resp && resp.data;
     if (!body) return;
     if (!d) {
-      body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">日志暂不可用(需配置 ADMIN_TOKEN)</td></tr>';
+      body.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);">日志暂不可用，请稍后重试</td></tr>';
       return;
     }
     const s = d.stats || {};
@@ -5153,7 +5337,10 @@ async function searchStocks() {
   body.innerHTML = '<div style="color:var(--text-muted);font-size:12px;padding:8px 0;">搜索中...</div>';
   let resp;
   try {
-    resp = await api('/api/market/search?q=' + encodeURIComponent(q));
+    // 2026-12-27 P1-04：throwOnError 让这里的 catch 真正生效（此前 api() 吞异常返回 null，
+    // 422/503 全被当成"数据源正常响应但没有匹配"）。
+    resp = await api('/api/market/search?q=' + encodeURIComponent(q), { throwOnError: true });
+    if (!resp) throw Object.assign(new Error('搜索失败，请稍后重试'), { code: 'SEARCH_FAILED' });
   } catch (e) {
     // 阶段四 U1/W1：数据源不可用时必须显示"故障"而不是"未找到匹配"，
     // 否则用户会把上游故障误判成"系统没有这只标的"。
@@ -6325,6 +6512,18 @@ async function runScan(type) {
   // 不能再往下渲染“暂无扫描结果”, 否则用户会把"数据源不可用"读成"今天没有机会"。
   if (!data) return;
   card.style.display = 'block';
+  // 2026-12-27 M-03：休市日回放的是最近交易日快照，必须显式标注来源与日期
+  const snapMeta = data._scanMeta || null;
+  const snapNote = document.getElementById('scanSnapshotNote');
+  if (snapNote) {
+    if (snapMeta && snapMeta.stale) {
+      snapNote.style.display = 'block';
+      snapNote.textContent = `今日休市：以下为最近交易日（${snapMeta.snapshotDate || '—'}）的成功扫描快照，不是实时结果；下一交易日开盘后会自动刷新。`;
+    } else {
+      snapNote.style.display = 'none';
+      snapNote.textContent = '';
+    }
+  }
 
   // 阶段二 R-13:删除 defaultResults 假标的; 空数组就是“暂无扫描结果”, 不伪造涨停/新高
   const results = (Array.isArray(data) ? data : []).map(r => ({
@@ -8214,8 +8413,10 @@ async function deleteFundPosition(code) {
 function customConfirm(title, message) {
   return new Promise(resolve => {
     const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
     modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:var(--qf-z-modal);display:flex;align-items:center;justify-content:center;';
-    modal.innerHTML = `<div style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;min-width:320px;max-width:90vw;box-shadow:var(--shadow);">
+    modal.innerHTML = `<div role="document" style="background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:24px;min-width:320px;max-width:90vw;box-shadow:var(--shadow);">
       <div style="font-size:14px;font-weight:600;color:var(--text-primary);margin-bottom:8px;">${escapeHtml(title)}</div>
       <div style="font-size:13px;color:var(--text-secondary);margin-bottom:20px;">${escapeHtml(message)}</div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
@@ -9871,7 +10072,63 @@ async function loadConfigData() {
   loadHealthStatus();
   loadAuthStatus();
   loadStrategyParams();
+  syncAppearanceUI();
 }
+
+/* ===== 2026-12-27 P3-03：主题 / 字号偏好 ===== */
+function _resolveTheme(theme) {
+  if (theme === 'auto') {
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+  }
+  return theme === 'light' ? 'light' : 'dark';
+}
+
+function applyAppearance(theme, fontSize, persist) {
+  theme = theme || 'dark';
+  fontSize = fontSize || 'normal';
+  if (persist !== false) {
+    try {
+      localStorage.setItem('qf_theme', theme);
+      localStorage.setItem('qf_fontsize', fontSize);
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
+  const resolved = _resolveTheme(theme);
+  if (resolved === 'light') document.documentElement.setAttribute('data-theme', 'light');
+  else document.documentElement.removeAttribute('data-theme');
+  if (fontSize === 'large' || fontSize === 'xlarge') document.documentElement.setAttribute('data-fontsize', fontSize);
+  else document.documentElement.removeAttribute('data-fontsize');
+}
+
+function applyAppearanceFromUI() {
+  const t = document.getElementById('themeSelect');
+  const f = document.getElementById('fontSizeSelect');
+  applyAppearance(t ? t.value : 'dark', f ? f.value : 'normal', true);
+  showToast('外观偏好已保存（仅本机浏览器）', 'success');
+}
+
+function syncAppearanceUI() {
+  let t = 'dark', f = 'normal';
+  try {
+    t = localStorage.getItem('qf_theme') || 'dark';
+    f = localStorage.getItem('qf_fontsize') || 'normal';
+  } catch (e) { /* 忽略 */ }
+  const ts = document.getElementById('themeSelect');
+  const fs = document.getElementById('fontSizeSelect');
+  if (ts) ts.value = t;
+  if (fs) fs.value = f;
+  applyAppearance(t, f, false);
+}
+
+// 跟随系统：系统配色变化时实时切换
+try {
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onSys = () => {
+      try { if ((localStorage.getItem('qf_theme') || 'dark') === 'auto') applyAppearance('auto', localStorage.getItem('qf_fontsize') || 'normal', false); } catch (e) { /* 忽略 */ }
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onSys);
+  }
+} catch (e) { /* 忽略 */ }
 
 function loadAuthStatus() {
   const token = localStorage.getItem('admin_token') || '';
@@ -9951,6 +10208,17 @@ function clearAdminToken() {
 async function loadSettings() {
   const configForm = document.getElementById('configForm');
   const riskParams = document.getElementById('riskParams');
+  // 2026-12-27 P2-01：无令牌时表单是 tokenGateHTML，保存按钮必须同步禁用并说明原因
+  const setSaveEnabled = (on) => {
+    ['saveConfigBtn', 'saveRiskParamsBtn'].forEach((id) => {
+      const b = document.getElementById(id);
+      if (!b) return;
+      b.disabled = !on;
+      b.style.opacity = on ? '' : '0.5';
+      b.style.cursor = on ? '' : 'not-allowed';
+      b.title = on ? '' : '未配置管理员 Token，请先到「管理鉴权」填写';
+    });
+  };
   // 未登录预检(2026-07-31):/api/config/settings 需鉴权,未设置 token 时 API 返回 401,
   // 原代码会回退到下方 defaultSettings mock(模拟盘/通知邮箱 admin@example.com 等假配置),
   // 用户可能误以为是已保存配置并直接保存。改为显示登录引导,不渲染表单不调用 API。
@@ -9958,8 +10226,10 @@ async function loadSettings() {
     const hint = tokenGateHTML('系统配置', { compact: true });
     if (configForm) configForm.innerHTML = hint;
     if (riskParams) riskParams.innerHTML = hint;
+    setSaveEnabled(false);
     return;
   }
+  setSaveEnabled(true);
   const data = await api('/api/config/settings');
   // mock 回退修复(2026-07-31):原代码在 API 返回空时回退到 defaultSettings mock
   // (模拟盘/通知邮箱 admin@example.com 等假配置),用户可能误以为是已保存配置并直接保存。
@@ -10040,11 +10310,20 @@ async function loadSettings() {
 }
 
 async function saveConfig() {
+  // 2026-12-27 P2-01：未配置 Token 时表单被替换为 tokenGateHTML，读取 .value 会抛 TypeError。
+  const modeEl = document.getElementById('cfg-trade-mode');
+  const emailEl = document.getElementById('cfg-email');
+  const wechatEl = document.getElementById('cfg-wechat');
+  const refreshEl = document.getElementById('cfg-refresh');
+  if (!modeEl || !emailEl || !wechatEl || !refreshEl) {
+    showToast('未配置管理员 Token，请先到「管理鉴权」填写后再保存', 'warning');
+    return;
+  }
   const settings = {
-    trade_mode: document.getElementById('cfg-trade-mode').value,
-    notify_email: document.getElementById('cfg-email').value,
-    notify_wechat: document.getElementById('cfg-wechat').value === 'true',
-    refresh_interval: parseInt(document.getElementById('cfg-refresh').value)
+    trade_mode: modeEl.value,
+    notify_email: emailEl.value,
+    notify_wechat: wechatEl.value === 'true',
+    refresh_interval: parseInt(refreshEl.value)
   };
 
   const result = await api('/api/config/settings', {
@@ -10058,10 +10337,18 @@ async function saveConfig() {
 }
 
 async function saveRiskParams() {
+  // 2026-12-27 P2-01：同 saveConfig，表单未渲染时先给引导，不抛 TypeError。
+  const maxPosEl = document.getElementById('risk-max-pos');
+  const stopLossEl = document.getElementById('risk-stop-loss');
+  const takeProfitEl = document.getElementById('risk-take-profit');
+  if (!maxPosEl || !stopLossEl || !takeProfitEl) {
+    showToast('未配置管理员 Token，请先到「管理鉴权」填写后再保存', 'warning');
+    return;
+  }
   const params = {
-    max_position: parseInt(document.getElementById('risk-max-pos').value),
-    stop_loss: parseFloat(document.getElementById('risk-stop-loss').value),
-    take_profit: parseFloat(document.getElementById('risk-take-profit').value)
+    max_position: parseInt(maxPosEl.value),
+    stop_loss: parseFloat(stopLossEl.value),
+    take_profit: parseFloat(takeProfitEl.value)
   };
 
   const result = await api('/api/config/settings', {
@@ -10089,6 +10376,89 @@ async function testNotify(type) {
   }
 }
 
+/** 2026-12-27 P1-05：顶栏连接状态点按 /api/health 的真实三态着色（up/degraded/down）。
+ *  此前该点写死 connected（绿色），数据源挂了也显示"实时"，与数据体检页 overall=down 矛盾。 */
+function _healthStateOf(data) {
+  if (!data) return 'down';
+  if (data.state === 'up' || data.state === 'degraded' || data.state === 'down') return data.state;
+  // 兼容旧后端：没有 state 字段时由既有字段推断
+  if (data.degraded === true) return 'down';
+  const ds = (data.data_sources || {}).status;
+  const rt = data.runtime_sources || {};
+  if (ds === 'partial' || ds === 'unavailable' || (Array.isArray(rt.down) && rt.down.length)) return 'degraded';
+  return 'up';
+}
+
+function _applyConnState(data) {
+  const dot = document.getElementById('connStatus');
+  if (!dot) return;
+  const state = _healthStateOf(data);
+  const reasons = Array.isArray(data && data.degraded_reasons) ? data.degraded_reasons : [];
+  dot.classList.remove('connected', 'degraded', 'disconnected');
+  if (state === 'up') {
+    dot.classList.add('connected');
+    dot.title = '连接状态：运行正常';
+    dot.setAttribute('aria-label', '连接状态：运行正常');
+    return;
+  }
+  const tip = (state === 'down' ? '服务降级' : '部分降级')
+    + (reasons.length ? '：' + reasons.join('；') : '（部分数据源或运行期源不可用）');
+  dot.classList.add(state === 'down' ? 'disconnected' : 'degraded');
+  dot.title = tip;
+  dot.setAttribute('aria-label', '连接状态：' + tip);
+}
+
+function refreshConnState() {
+  api('/api/health').then((data) => { if (data) _applyConnState(data); }).catch(() => {});
+}
+
+/** 2026-12-27 P3-04 / C-09：数据与能力状态总览。
+ *  把「哪些增强能力因缺配置/上游故障不可用」集中到一处：综合三态、AI 增强 Key、
+ *  LLM Provider、核心数据源、运行期断源、只读体验令牌开关。缺失即明示"未配置/不可用"，
+ *  不用绿色"正常"掩盖。 */
+function _renderCapabilityOverview(data) {
+  const st = _healthStateOf(data);
+  const stLabel = st === 'up' ? '运行正常' : (st === 'degraded' ? '部分降级' : '核心能力不可用');
+  const stColor = st === 'up' ? 'var(--color-down)' : (st === 'degraded' ? 'var(--color-warning)' : 'var(--color-up)');
+  const reasons = Array.isArray(data.degraded_reasons) ? data.degraded_reasons : [];
+  const keyLabels = {
+    agnes: 'Agnes（主 LLM）', ttapi: 'TTAPI（研报增强）', tavily: 'Tavily（新闻检索）',
+    tinyfish: 'TinyFish（深度检索）', openai_key: 'OpenAI Key', api_key: '通用 API Key',
+  };
+  const keys = data.ai_keys || {};
+  const keyRows = Object.keys(keyLabels).map((k) => {
+    const on = !!keys[k];
+    return `<span style="display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;font-size:11px;`
+      + `background:${on ? 'rgba(52,211,153,0.12)' : 'rgba(245,165,36,0.12)'};color:${on ? 'var(--color-down)' : 'var(--color-warning)'};">`
+      + `${escapeHtml(keyLabels[k])} · ${on ? '已配置' : '未配置'}</span>`;
+  }).join(' ');
+  const providers = Array.isArray(data.ai_providers) ? data.ai_providers : [];
+  const providerLine = providers.length
+    ? `可用 Provider：${escapeHtml(providers.join('、'))}`
+    : '当前没有任何可用 LLM Provider（AI 分析不可用）';
+  const ds = data.data_sources || {};
+  const dsStatus = ds.status === 'ok' ? '正常' : ds.status === 'partial' ? '部分不可用' : ds.status === 'unavailable' ? '全部不可用' : '未知';
+  const rt = data.runtime_sources || {};
+  const down = Array.isArray(rt.down) ? rt.down : [];
+  const degradedSrc = Array.isArray(rt.degraded) ? rt.degraded : [];
+  const rows = [
+    ['综合状态', `<span style="color:${stColor};font-weight:600;">${stLabel}</span>${reasons.length ? ' · ' + escapeHtml(reasons.join('；')) : ''}`],
+    ['核心数据源（东财/腾讯）', escapeHtml(dsStatus)],
+    ['运行期断源', down.length ? `<span style="color:var(--color-warning);">${escapeHtml(down.join('、'))}</span>` : '无'],
+    ['运行期降级', degradedSrc.length ? escapeHtml(degradedSrc.join('、')) : '无'],
+    ['AI 分析', `${data.ai_ready ? '<span style="color:var(--color-down);">可用</span>' : '<span style="color:var(--color-warning);">不可用</span>'} · ${providerLine}`],
+    ['只读体验令牌（READONLY_TOKENS）', data.readonly_enabled
+      ? '已启用：访客可用只读令牌查看，写操作仍被拒绝'
+      : '未启用（部署平台设置 READONLY_TOKENS 后，可分发只读体验令牌）'],
+  ];
+  return '<div style="margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:rgba(148,163,184,0.05);">'
+    + '<div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px;">数据与能力状态总览</div>'
+    + rows.map(r => `<div style="display:flex;gap:10px;padding:4px 0;font-size:12px;line-height:1.5;">`
+      + `<span style="min-width:150px;color:var(--text-muted);">${r[0]}</span><span style="flex:1;color:var(--text-secondary);">${r[1]}</span></div>`).join('')
+    + `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">${keyRows}</div>`
+    + '</div>';
+}
+
 function loadHealthStatus() {
   const container = document.getElementById('healthPanel');
 
@@ -10102,11 +10472,19 @@ function loadHealthStatus() {
       container.innerHTML = '<div style="color:var(--color-warning);text-align:center;padding:20px;">健康检查接口不可达,请稍后重试</div>';
       return;
     }
+    _applyConnState(data);
     let checks = [];
     // 阶段六:degraded 与 version 为后端新增附加字段(旧版本缺省时保持原显示)
-    const degraded = data.degraded === true;
-    checks.push({name:'API服务', status: degraded ? 'warn' : 'ok',
-                 detail: degraded ? '降级运行(部分能力不可用)' : '运行正常'});
+    // 2026-12-27 P1-05：按真实三态展示，并列出降级原因，不再只写"运行正常"
+    const hState = _healthStateOf(data);
+    const hReasons = Array.isArray(data.degraded_reasons) ? data.degraded_reasons : [];
+    checks.push({
+      name: 'API服务',
+      status: hState === 'up' ? 'ok' : (hState === 'down' ? 'err' : 'warn'),
+      detail: hState === 'up'
+        ? '运行正常'
+        : (hState === 'down' ? '核心能力不可用' : '部分降级') + (hReasons.length ? ' · ' + hReasons.join('；') : '')
+    });
     checks.push({name:'AkShare', status: data.akshare ? 'ok' : 'warn', detail: data.akshare ? '已安装' : '未安装'});
     // P1(2026-11-30)：东财/腾讯真实探针 + 运行期断源。
     // "akshare 已安装"只说明 import 成功，扫描端点 503 时它照样是绿的 ——
@@ -10137,7 +10515,7 @@ function loadHealthStatus() {
       checks.push({name:'分析引擎', status: hasKey ? 'ok' : 'warn', detail: hasKey ? '已就绪' : '未配置'});
     }
 
-    let html = checks.map(c => {
+    let html = _renderCapabilityOverview(data) + checks.map(c => {
       const dotClass = c.status === 'ok' ? 'health-ok' : c.status === 'warn' ? 'health-warn' : 'health-err';
       return `<div style="display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--border);">
         <span class="health-dot ${dotClass}"></span>
@@ -10444,10 +10822,15 @@ document.addEventListener('DOMContentLoaded', () => {
   else switchPage(deepLink);
   window.addEventListener('hashchange', () => {
     const h = (window.location.hash || '').replace(/^#/, '');
-    if (h && document.getElementById('page-' + h)) switchPage(h);
+    if (!h) return;
+    if (document.getElementById('page-' + h)) { switchPage(h); return; }
+    /* 2026-12-27 P1-02：非法 hash 不再静默忽略并留在地址栏，规范化回工作台并给出提示 */
+    showToast(`页面「${h}」不存在，已返回工作台`, 'warning');
+    switchPage('workbench');
   });
   /* 顶栏指数条与工作台共用一次请求：工作台落地时仍需填充 topbar */
   loadIndexData();
+  refreshConnState(); // 2026-12-27 P1-05：顶栏状态点按 /api/health 真实三态着色
   loadLlmProvider();
   updateFreshness();
   // ===== STAGE5: status ===== 统一状态组件挂载(T05):空态显式提示,不显示 0.00%
@@ -10491,6 +10874,8 @@ document.addEventListener('DOMContentLoaded', () => {
 <script src="/static/js/ai-script.js"></script>
 <!-- ===== STAGE6-PRED: 时段分析/次日预测/AI 准确率看板(监控容器;包装 switchPage 接入) ===== -->
 <script src="/static/js/prediction.js"></script>
+<!-- 2026-12-27：补齐未接入端点（资金流/新闻/基金估值/多智能体/LLM 路由/Webhook 扫描） -->
+<script src="/static/js/extra-tools.js?v=20261227a"></script>
 <!-- ===== STAGE6-PRED: 板块二级页(行情容器;复用既有 /api/market/sector_flow) ===== -->
 <script src="/static/js/sector-board.js?v=20261122c"></script>
 <!-- ===== 市场风格:防守/进攻归组对照(复用 /api/market/sector_flow, 包装 switchPage 接入) ===== -->

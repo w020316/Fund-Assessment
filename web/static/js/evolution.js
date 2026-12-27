@@ -95,6 +95,8 @@
   // ===== F1/F2: switchPage 父子联动(包装, 不改 STAGE5_PAGE_MAP) =====
 
   function activateEvolutionPage(loader) {
+    /* 2026-12-27 P1-03：包装器绕过了原 switchPage，这里补上同样的跨页错误卡清理 */
+    if (typeof hideApiError === 'function') hideApiError();
     document.querySelectorAll('.page').forEach(function (p) { p.classList.remove('active'); });
     document.querySelectorAll('.nav-item').forEach(function (n) { n.classList.remove('active'); });
     document.querySelectorAll('.bottom-tab-item').forEach(function (n) { n.classList.remove('active'); });
@@ -107,6 +109,8 @@
     document.querySelectorAll('.hud-subtab').forEach(function (t) { t.classList.remove('active'); });
     const sub = document.querySelector(`.hud-subtab[data-page="${EVO_PAGE}"]`);
     if (sub) sub.classList.add('active');
+    /* 2026-12-27 P1-02：把当前页写进 hash，刷新/分享才能回到策略进化，而不是落回今日推荐 */
+    if (typeof qfSetPageHash === 'function') qfSetPageHash(EVO_PAGE);
     if (typeof loader === 'function') loader();
   }
 

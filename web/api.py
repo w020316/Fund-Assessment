@@ -513,6 +513,15 @@ def _runtime_sources_summary() -> dict:
     return {"tracked": len(sources), "down": down, "degraded": degraded, "unknown": unknown}
 
 
+def _readonly_enabled() -> bool:
+    """是否配置了只读/体验令牌（READONLY_TOKENS / READONLY_TOKEN）。"""
+    try:
+        from src.utils.auth import _get_readonly_tokens
+        return bool(_get_readonly_tokens())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @app.get("/api/health")
 async def health_check():
     from src.core.ai_service import _check_api_keys
@@ -544,9 +553,41 @@ async def health_check():
     # data_sources.status="partial" 里，避免一次抖动就把整站标成降级。
     data_sources = await asyncio.to_thread(_probe_data_sources)
     runtime_sources = _runtime_sources_summary()
+    # 2026-12-27 P1-05：三态健康口径（up / degraded / down）。
+    # 此前 status 恒为 "ok"、degraded 只在"全挂"时为 True，导致「单路数据源挂了 +
+    # 3 个运行期源 down」时前端仍显示绿色"实时"，与 /api/data/health 的 overall=down 矛盾。
+    # 为兼容既有契约（Render 探活与存量测试钉住 status=ok / degraded 仅全挂为 True），
+    # 新增 state 与 degraded_reasons 字段承载真实状态，不改旧字段语义。
+    reasons: list[str] = []
+    if not checks["data_source"]:
+        reasons.append("行情数据源依赖缺失（akshare/核心模块未就绪）")
+    if not checks["ai"]:
+        reasons.append("AI 分析不可用（无可用 Provider）")
+    ds_status = data_sources.get("status")
+    if ds_status in ("partial", "unavailable"):
+        down_names = [
+            name for name, info in (data_sources.get("sources") or {}).items()
+            if isinstance(info, dict) and info.get("ok") is False
+        ]
+        label = "全部不可用" if ds_status == "unavailable" else "部分不可用"
+        reasons.append(f"核心行情源{label}" + (f"：{'、'.join(down_names)}" if down_names else ""))
+    runtime_down = runtime_sources.get("down") or []
+    if runtime_down:
+        reasons.append(f"运行期断源 {len(runtime_down)} 个：{'、'.join(str(x) for x in runtime_down)}")
+    if runtime_sources.get("degraded"):
+        reasons.append(f"运行期降级 {len(runtime_sources['degraded'])} 个：{'、'.join(str(x) for x in runtime_sources['degraded'])}")
+    hard_down = (not checks["data_source"]) or ds_status == "unavailable"
+    if hard_down:
+        health_state = "down"
+    elif reasons:
+        health_state = "degraded"
+    else:
+        health_state = "up"
     return {
         "status": "ok",
         "degraded": (not all(checks.values())) or data_sources["status"] == "unavailable",
+        "state": health_state,
+        "degraded_reasons": reasons,
         "checks": checks,
         "data_sources": data_sources,
         "runtime_sources": runtime_sources,
@@ -556,6 +597,8 @@ async def health_check():
         "core_modules": _HAS_CORE,
         "ai_ready": has_ai,
         "ai_keys": keys,
+        # 2026-12-27 M-05/M-06：是否配置了只读/体验令牌（READONLY_TOKENS）
+        "readonly_enabled": _readonly_enabled(),
         # 路由器视角的真实可用 Provider 列表（空数组表示当前没有任何 LLM 可用），
         # 前端/运维据此判断"AI 是否真的能用"，而不是只看 key 是否存在。
         "ai_providers": available_providers,

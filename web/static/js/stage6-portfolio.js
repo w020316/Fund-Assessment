@@ -61,6 +61,22 @@
     return Promise.resolve(fn(url, options));
   }
 
+  /** 2026-12-27 P1-01：未配置管理员令牌时渲染统一鉴权引导（含「去设置」按钮），
+   *  不再把 401 一律写成「接口无响应」。返回 true 表示已接管渲染，调用方直接 return。 */
+  function hasAdminToken() {
+    if (typeof _hasAdminToken === 'function') { try { return !!_hasAdminToken(); } catch (e) { /* fallthrough */ } }
+    try { return !!localStorage.getItem('admin_token'); } catch (e) { return false; }
+  }
+
+  function gateIfNoToken(body, what) {
+    if (hasAdminToken()) return false;
+    if (!body) return true;
+    body.innerHTML = (typeof tokenGateHTML === 'function')
+      ? tokenGateHTML(what, { compact: true })
+      : '<div class="st6-note">未配置管理员 Token，请到「设置 → 管理鉴权」填写后重试。</div>';
+    return true;
+  }
+
   /** 置信度徽标(必须展示,含人话原因) */
   function confBadge(confidence, reason) {
     const cls = { high: 'st6-conf-high', medium: 'st6-conf-medium', low: 'st6-conf-low' }[confidence] || 'st6-conf-low';
@@ -74,6 +90,8 @@
   // 其余页面透传原实现(存量函数零搬动)。
 
   function activateStage6Page(name, loader) {
+    /* 2026-12-27 P1-03：包装器绕过了原 switchPage，这里补上同样的跨页错误卡清理 */
+    if (typeof hideApiError === 'function') hideApiError();
     document.querySelectorAll('.page').forEach(function (p) { p.classList.remove('active'); });
     document.querySelectorAll('.nav-item').forEach(function (n) { n.classList.remove('active'); });
     document.querySelectorAll('.bottom-tab-item').forEach(function (n) { n.classList.remove('active'); });
@@ -86,6 +104,8 @@
     document.querySelectorAll('.hud-subtab').forEach(function (t) { t.classList.remove('active'); });
     const sub = document.querySelector('.hud-subtab[data-page="' + name + '"]');
     if (sub) sub.classList.add('active');
+    /* 2026-12-27 P1-02：把当前页写进 hash，刷新/分享才能回到盯盘·风险，而不是落回持仓管理 */
+    if (typeof qfSetPageHash === 'function') qfSetPageHash(name);
     if (typeof loader === 'function') loader();
   }
 
@@ -109,7 +129,7 @@
     renderStatus(body, 'loading');
     callApi('/api/portfolio/watchboard' + (force ? '?force=true' : ''))
       .then(function (data) {
-        if (!data) throw new Error('接口无响应');
+        if (!data) { if (gateIfNoToken(body, '盯盘')) return; throw new Error('接口无响应或上游不可用'); }
         wbState.loaded = true;
         renderWatchboard(data);
       })
@@ -313,7 +333,7 @@
     });
     callApi('/api/portfolio/risk?window=' + encodeURIComponent(riskState.window))
       .then(function (data) {
-        if (!data) throw new Error('接口无响应');
+        if (!data) { if (gateIfNoToken(body, '风险指标')) return; throw new Error('接口无响应或上游不可用'); }
         riskState.loaded = true;
         renderRisk(data);
       })
@@ -389,7 +409,7 @@
     renderStatus(body, 'loading');
     callApi('/api/portfolio/xray')
       .then(function (data) {
-        if (!data) throw new Error('接口无响应');
+        if (!data) { if (gateIfNoToken(body, '持仓 X-Ray')) return; throw new Error('接口无响应或上游不可用'); }
         renderXray(data);
       })
       .catch(function (e) {
@@ -507,7 +527,7 @@
       method: 'POST',
       body: JSON.stringify({ payload: ledgerState.payload, dry_run: true }),
     }).then(function (data) {
-      if (!data) throw new Error('接口无响应');
+      if (!data) { if (gateIfNoToken(body, '账本导入校验')) return; throw new Error('接口无响应或上游不可用'); }
       if (!data.success) {
         if (body) body.innerHTML = '<div class="st6-xray-warn">校验失败(整包拒绝): ' +
           esc((data.errors || []).join('; ')) + '</div>';
@@ -998,7 +1018,7 @@
     });
     callApi('/api/portfolio/attribution?window=' + encodeURIComponent(attrState.window))
       .then(function (data) {
-        if (!data) throw new Error('接口无响应');
+        if (!data) { if (gateIfNoToken(body, '收益归因')) return; throw new Error('接口无响应或上游不可用'); }
         attrState.loaded = true;
         renderAttribution(data);
       })
@@ -1087,6 +1107,7 @@
       callApi('/api/portfolio/rebalance/config'),
       callApi('/api/fund/positions'),
     ]).then(function (res) {
+      if (!res[0] && !res[1] && gateIfNoToken(box, '再平衡配置')) return;
       rbState.loaded = true;
       renderRebalanceEditor(res[0] || {}, res[1] || {});
     }).catch(function (e) {
@@ -1173,7 +1194,7 @@
     if (!body) return;
     renderStatus(body, 'loading');
     callApi('/api/portfolio/rebalance/preview').then(function (data) {
-      if (!data) throw new Error('接口无响应');
+      if (!data) { if (gateIfNoToken(body, '再平衡建议')) return; throw new Error('接口无响应或上游不可用'); }
       renderRebalancePreview(data);
     }).catch(function (e) {
       renderStatus(body, 'error', '再平衡建议生成失败', String(e && e.message || e));

@@ -1,0 +1,116 @@
+/* ============================================================================
+ * 2026-12-27 P3-03：主题（深色 / 浅色 / 跟随系统）与字号（标准 / 大）
+ * ----------------------------------------------------------------------------
+ * 只覆盖 token（tokens.css 的 --qf-* 与 index.html :root 的存量变量），
+ * 不改任何组件规则；通过 html[data-theme="light"] / html[data-fontsize="large"] 生效。
+ * 偏好由 index.html <head> 的内联脚本在首帧前写入，避免闪烁；设置页「外观」卡片可切换。
+ * ========================================================================== */
+:root { color-scheme: dark; }
+
+html[data-theme="light"] {
+  color-scheme: light;
+  /* ---- Aurora token 浅色映射（保持红涨绿跌） ---- */
+  --qf-bg-void: #f3f6fb;
+  --qf-bg-deep: #eaeff7;
+  --qf-bg-surface: #ffffff;
+  --qf-bg-elev: #f7f9fd;
+  --qf-bg-elev2: #e8eef8;
+  --qf-bg-glass: rgba(255, 255, 255, .82);
+  --qf-bg-glass-hi: rgba(255, 255, 255, .94);
+  --qf-bg-scrim: rgba(15, 23, 42, .42);
+  --qf-text-primary: #0f1b2d;
+  --qf-text-secondary: #3b4c62;
+  --qf-text-muted: #56677d;
+  --qf-text-disabled: #8b9aad;
+  --qf-ink: #ffffff;
+  --qf-line-1: #d6dfeb;
+  --qf-line-2: #bcc9da;
+  --qf-line-neon: rgba(14, 116, 144, .32);
+  --qf-glow-cyan: 0 0 0 1px rgba(14, 116, 144, .26), 0 0 16px rgba(14, 116, 144, .10);
+  --qf-inner-hairline: inset 0 1px 0 rgba(255, 255, 255, .75);
+  --qf-neon-cyan: #0e7490;
+  --qf-neon-azure: #1d4ed8;
+  --qf-neon-violet: #6d28d9;
+  --qf-neon-magenta: #be185d;
+  --qf-grad-aurora: linear-gradient(100deg, #0e7490 0%, #1d4ed8 34%, #6d28d9 66%, #be185d 100%);
+  --qf-grad-cyan: linear-gradient(135deg, #0e7490 0%, #1d4ed8 100%);
+  --qf-sem-up: #d92d20;
+  --qf-sem-down: #15803d;
+  --qf-sem-warn: #b45309;
+  --qf-sem-info: #0369a1;
+  --qf-sem-critical: #b91c1c;
+  --qf-shadow-1: 0 2px 8px rgba(15, 23, 42, .08);
+  --qf-shadow-2: 0 8px 24px rgba(15, 23, 42, .12);
+  --qf-shadow-3: 0 24px 64px rgba(15, 23, 42, .18);
+  --qf-focus-ring: 0 0 0 2px var(--qf-bg-surface), 0 0 0 4px var(--qf-neon-cyan);
+
+  /* ---- 面板 token（workbench / 行情子页共用，浅色下需同步覆写，否则出现深色瓷砖） ---- */
+  --qf-panel-bg: #ffffff;
+  --qf-panel-bg-2: #f2f5fb;
+  --qf-panel-bg-3: #e8eef8;
+  --qf-panel-line: #d6dfeb;
+  --qf-panel-line-hi: #b6c4d8;
+  --qf-panel-line-soft: rgba(15, 23, 42, .14);
+  --qf-panel-line-dash: rgba(15, 23, 42, .10);
+  --qf-panel-accent: #4338ca;
+  --qf-panel-accent-soft: rgba(67, 56, 202, .10);
+  --qf-panel-hover: rgba(67, 56, 202, .06);
+  --qf-panel-tint: rgba(15, 23, 42, .02);
+  --qf-panel-tint-hi: rgba(15, 23, 42, .05);
+  --qf-panel-faint: #6b7c93;
+
+  /* ---- index.html :root 存量变量回退（未挂 hud-theme 时也生效） ---- */
+  --bg-primary: #f3f6fb;
+  --bg-card: #ffffff;
+  --bg-card-hover: #eaeff7;
+  --border: #d6dfeb;
+  --border-light: #bcc9da;
+  --text-primary: #0f1b2d;
+  --text-secondary: #3b4c62;
+  --text-muted: #56677d;
+  --text-tertiary: #56677d;
+  --bg-hover: rgba(15, 23, 42, .05);
+  --accent: #0e7490;
+  --accent-blue: #0e7490;
+  --accent-cyan: #0e7490;
+  --accent-purple: #6d28d9;
+  --color-up: #d92d20;
+  --color-down: #15803d;
+  --color-flat: #64748b;
+  --color-info: #0369a1;
+  --color-warning: #b45309;
+  --color-critical: #b91c1c;
+  --shadow: 0 4px 16px rgba(15, 23, 42, .10);
+}
+
+html[data-theme="light"] body,
+html[data-theme="light"] body.hud-theme {
+  background: var(--qf-bg-void);
+  color: var(--qf-text-primary);
+}
+html[data-theme="light"] .topbar { background: var(--qf-bg-surface); border-bottom-color: var(--qf-line-1); }
+html[data-theme="light"] .sidebar,
+html[data-theme="light"] nav.sidebar { background: var(--qf-bg-deep); border-right-color: var(--qf-line-1); }
+html[data-theme="light"] .card { background: var(--bg-card); border-color: var(--border); }
+html[data-theme="light"] .btn-primary { color: #ffffff; }
+html[data-theme="light"] .qf-flyout { background: var(--qf-bg-surface); }
+html[data-theme="light"] .qf-cmdk__box { background: var(--qf-bg-surface); }
+html[data-theme="light"] .api-error-panel .aep-title { color: #991b1b; }
+html[data-theme="light"] .api-error-panel { background: #fef2f2; border-color: #fca5a5; color: #7f1d1d; }
+
+/* ---- 字号：大字号模式整体放大 10%（html zoom，Chromium/Edge/Firefox 124+ 均支持） ---- */
+html[data-fontsize="large"] { zoom: 1.1; }
+html[data-fontsize="xlarge"] { zoom: 1.2; }
+
+/* ---- 2026-12-27：工作台里少数硬编码深色底的面板（非 token），浅色下改为浅底 ---- */
+html[data-theme="light"] #page-workbench .wb-panel {
+  background: linear-gradient(180deg, #ffffff, #f6f8fd);
+}
+html[data-theme="light"] #page-workbench .wb-mini,
+html[data-theme="light"] #page-workbench .wb-phase-cell {
+  background: #f4f7fc;
+}
+html[data-theme="light"] #page-workbench .wb-btn-primary { color: #ffffff; }
+html[data-theme="light"] #page-workbench .wb-btn-primary:hover { background: #5b54e0; border-color: #5b54e0; color: #ffffff; }
+html[data-theme="light"] #page-workbench .wb-hot-row:hover { background: rgba(15, 23, 42, .04); }
+html[data-theme="light"] #page-workbench .wb-pf-total { background: #f4f7fc; }

@@ -2,8 +2,8 @@
  * 缠论结构（简化）前端渲染。
  *
  * 数据: GET /api/market/chanlun?code=&period=&count=
- * 展示: 分型 / 笔 / 中枢 / MACD 面积背驰 / 买卖点观察 + SVG 结构图。
- * 口径: 后端已声明未实现线段与级别递归；这里只做可视化，不推断收益。
+ * 展示: 分型 / 笔 / 线段 / 中枢（笔级别 + 线段级别）/ MACD 面积背驰 / 买卖点观察 + SVG 结构图。
+ * 口径: 后端为简化缠论（笔破坏法线段 + 两级递归），未实现走势类型分解与区间套；只做可视化，不推断收益。
  */
 (function () {
   'use strict';
@@ -101,6 +101,19 @@
         + '</g>';
     }).join('');
 
+    /* 2026-12-27 M-01：线段用更粗的折线叠加在笔之上（同色系加深），端点取线段首尾笔端点 */
+    var segPoints = (data.segments || []).map(function (s) {
+      if (beforeWindow(s.start_date) && beforeWindow(s.end_date)) return null;
+      var a = clampIdx(s.start_date), b = clampIdx(s.end_date);
+      if (a === null || b === null) return null;
+      return [x(a), y(s.start_price), x(b), y(s.end_price)];
+    }).filter(Boolean);
+    var segments = segPoints.length
+      ? '<polyline class="cl-segment" points="' + segPoints.map(function (p) {
+        return p[0].toFixed(1) + ',' + p[1].toFixed(1);
+      }).join(' ') + '"/>'
+      : '';
+
     var points = (data.strokes || []).map(function (s) {
       if (beforeWindow(s.start_date) && beforeWindow(s.end_date)) return null;
       var a = clampIdx(s.start_date), b = clampIdx(s.end_date);
@@ -126,12 +139,12 @@
 
     var first = bars[0].date, last = bars[n - 1].date;
     return '<div class="cl-chart-wrap">'
-      + '<svg class="cl-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="缠论结构图：K 线、笔、中枢与买卖点观察">'
-      + grid + candles + pivots + strokes + markers
+      + '<svg class="cl-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="缠论结构图：K 线、笔、线段、中枢与买卖点观察">'
+      + grid + candles + pivots + strokes + segments + markers
       + '<text class="cl-axis" x="' + padL + '" y="' + (H - 6) + '">' + esc(first) + '</text>'
       + '<text class="cl-axis" x="' + (W - padR - 64) + '" y="' + (H - 6) + '">' + esc(last) + '</text>'
       + '</svg></div>'
-      + '<div class="cl-legend"><span><i class="cl-lg-stroke"></i>笔</span><span><i class="cl-lg-pivot"></i>中枢</span>'
+      + '<div class="cl-legend"><span><i class="cl-lg-stroke"></i>笔</span><span><i class="cl-lg-segment"></i>线段</span><span><i class="cl-lg-pivot"></i>中枢</span>'
       + '<span><i class="cl-lg-up"></i>涨</span><span><i class="cl-lg-down"></i>跌</span>'
       + '<span class="cl-legend-note">最近 ' + n + ' 根 K 线</span></div>';
   }
@@ -141,12 +154,19 @@
     var s = data.summary || {};
     var ls = s.last_stroke || {};
     var lp = s.last_pivot || {};
+    var sg = s.last_segment || {};
     var items = [
       {
         k: '当前笔',
         v: ls.direction ? ((ls.direction === 'up' ? '向上' : '向下') + ' ' + pct(ls.start_price) + ' → ' + pct(ls.end_price)) : '—',
         s: ls.start_date ? (ls.start_date + ' → ' + ls.end_date) : '笔数不足',
         cls: ls.direction === 'up' ? 'is-up' : (ls.direction === 'down' ? 'is-down' : '')
+      },
+      {
+        k: '当前线段',
+        v: sg.direction ? ((sg.direction === 'up' ? '向上' : '向下') + ' ' + pct(sg.start_price) + ' → ' + pct(sg.end_price)) : '—',
+        s: sg.start_date ? (sg.start_date + ' → ' + sg.end_date + ' · ' + (sg.stroke_count || '—') + ' 笔') : '线段不足 3 笔',
+        cls: sg.direction === 'up' ? 'is-up' : (sg.direction === 'down' ? 'is-down' : '')
       },
       {
         k: '最近中枢',
@@ -185,6 +205,26 @@
           + '<td class="cl-num">' + p.strokes + '</td></tr>';
       }).join('')
       : '<tr><td colspan="4" class="cl-td-empty">暂无三笔重叠中枢</td></tr>';
+    var segs = data.segments || [];
+    var segRows = segs.length
+      ? segs.slice().reverse().map(function (g) {
+        return '<tr><td>' + esc(g.start_date) + ' → ' + esc(g.end_date) + '</td>'
+          + '<td>' + (g.direction === 'up' ? '向上' : '向下') + '</td>'
+          + '<td class="cl-num">' + pct(g.start_price) + ' → ' + pct(g.end_price) + '</td>'
+          + '<td class="cl-num">' + (g.stroke_count || '—') + '</td></tr>';
+      }).join('')
+      : '<tr><td colspan="4" class="cl-td-empty">暂无满足 3 笔的线段</td></tr>';
+    var levels = data.levels || [];
+    var lvRows = levels.length
+      ? levels.map(function (lv) {
+        var ps = lv.pivots || [];
+        var last = ps.length ? ps[ps.length - 1] : null;
+        return '<tr><td>' + esc(lv.level) + '级别</td>'
+          + '<td class="cl-num">' + esc(String(lv.count || 0)) + '</td>'
+          + '<td class="cl-num">' + esc(String(ps.length || 0)) + '</td>'
+          + '<td class="cl-num">' + (last ? pct(last.zd) + ' ~ ' + pct(last.zg) : '—') + '</td></tr>';
+      }).join('')
+      : '<tr><td colspan="4" class="cl-td-empty">暂无级别结构</td></tr>';
     var sRows = signals.length
       ? signals.slice().reverse().map(function (x) {
         return '<tr><td><span class="cl-signal-tag ' + (x.label.indexOf('买') >= 0 ? 'is-buy' : 'is-sell') + '">' + esc(x.label) + '</span></td>'
@@ -196,6 +236,10 @@
     return '<div class="cl-tables">'
       + '<div class="cl-table-block"><div class="cl-table-title">最近中枢</div>'
       + '<div class="table-wrap" tabindex="0"><table class="cl-table"><thead><tr><th>区间</th><th>中枢 ZD~ZG</th><th>波动 DD~GG</th><th>笔数</th></tr></thead><tbody>' + pRows + '</tbody></table></div></div>'
+      + '<div class="cl-table-block"><div class="cl-table-title">线段（笔破坏法 · 至少 3 笔）</div>'
+      + '<div class="table-wrap" tabindex="0"><table class="cl-table"><thead><tr><th>区间</th><th>方向</th><th>起止价</th><th>笔数</th></tr></thead><tbody>' + segRows + '</tbody></table></div></div>'
+      + '<div class="cl-table-block"><div class="cl-table-title">级别递归（笔 → 线段）</div>'
+      + '<div class="table-wrap" tabindex="0"><table class="cl-table"><thead><tr><th>级别</th><th>单元数</th><th>中枢数</th><th>最近中枢 ZD~ZG</th></tr></thead><tbody>' + lvRows + '</tbody></table></div></div>'
       + '<div class="cl-table-block"><div class="cl-table-title">买卖点观察</div>'
       + '<div class="table-wrap" tabindex="0"><table class="cl-table"><thead><tr><th>类型</th><th>日期</th><th>价格</th><th>说明</th></tr></thead><tbody>' + sRows + '</tbody></table></div></div>'
       + '</div>';
@@ -232,7 +276,7 @@
     /* r9-S5 R1: 按钮 loading 态(约 5-10s 计算期间禁用防重复点击, 文案给明确预期) */
     var btn = document.getElementById('clLoadBtn');
     if (btn) { btn.disabled = true; btn.textContent = '计算中…'; }
-    renderEmpty('正在拉取 K 线并计算分型 / 笔 / 中枢…');
+    renderEmpty('正在拉取 K 线并计算分型 / 笔 / 线段 / 中枢…');
     try {
       var resp = await api('/api/market/chanlun?code=' + encodeURIComponent(code)
         + '&period=' + encodeURIComponent(period) + '&count=180');

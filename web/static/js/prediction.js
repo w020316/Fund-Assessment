@@ -281,7 +281,117 @@
       + esc(d.weeks_requested || 8) + ' 周</div>';
   }
 
+  // ===== 2026-12-27 M-04：预测闭环管理员操作（生成 / 校验 / 导出）=====
+  // 后端已有 /predictions/generate、/recommendations/generate、/verify、/export，
+  // 此前前端无入口，导致「今日推荐」提示「盘后未生成」时用户无手动触发办法。
+
+  function hasAdminToken() {
+    try { return !!localStorage.getItem('admin_token'); } catch (e) { return false; }
+  }
+
+  function ensureAdminBar() {
+    if (document.getElementById('predAdminBar')) return;
+    var anchor = document.getElementById('predSessionSection');
+    if (!anchor || !anchor.parentNode) return;
+    var bar = document.createElement('div');
+    bar.id = 'predAdminBar';
+    bar.className = 'card mb-16';
+    var body;
+    if (hasAdminToken()) {
+      body = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
+        + '<button type="button" class="btn btn-sm btn-primary" style="min-height:36px;" onclick="PredictionPage.generatePrediction(this)">生成今日预测</button>'
+        + '<button type="button" class="btn btn-sm btn-outline" style="min-height:36px;" onclick="PredictionPage.generateRecommendations(this)">生成今日推荐</button>'
+        + '<button type="button" class="btn btn-sm btn-outline" style="min-height:36px;" onclick="PredictionPage.verifyToday(this)">校验今日预测</button>'
+        + '<button type="button" class="btn btn-sm btn-outline" style="min-height:36px;" onclick="PredictionPage.exportDb(this)">导出预测库</button>'
+        + '</div>'
+        + '<div style="font-size:11px;color:var(--text-muted);margin-top:6px;">与定时任务调用同一组端点：非交易日会自动跳过；同日重复生成幂等覆盖；导出为 SQLite 全库字节流（含历史数据，仅管理员可用）。</div>';
+    } else {
+      body = (typeof tokenGateHTML === 'function')
+        ? tokenGateHTML('预测生成 / 校验 / 导出')
+        : '<div style="font-size:12px;color:var(--color-warning);">未配置管理员 Token，预测生成/校验/导出不可用；下方只读数据仍可查看。</div>';
+    }
+    bar.innerHTML = '<div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
+      + '<span>预测闭环操作（生成 / 校验 / 导出）</span>'
+      + '<span class="pred-muted" style="font-size:11px;">需管理员 Token</span></div>'
+      + body + '<div id="predAdminMsg" style="font-size:12px;margin-top:8px;color:var(--text-muted);"></div>';
+    anchor.parentNode.insertBefore(bar, anchor);
+  }
+
+  function _adminMsg(text, isErr) {
+    var el = document.getElementById('predAdminMsg');
+    if (el) el.innerHTML = '<span style="color:' + (isErr ? 'var(--color-warning)' : 'var(--color-down)') + ';">' + esc(text) + '</span>';
+    if (typeof showToast === 'function') showToast(text, isErr ? 'error' : 'success');
+  }
+
+  function _resultText(label, r, body) {
+    if (r.ok) {
+      var d = (body && body.data) || {};
+      if (d.skipped) return label + '：非交易日，已跳过';
+      if (d.reason === 'non_trading_day') return label + '：非交易日，已跳过';
+      return label + '完成' + (d.message ? '（' + d.message + '）' : '');
+    }
+    if (r.status === 401) return label + '失败：需要管理员 Token（或令牌无效）';
+    if (r.status === 403) return label + '失败：' + ((body && body.detail) || '无权限（只读令牌不能执行写操作）');
+    var msg = (body && (body.message || body.detail)) || ('HTTP ' + r.status);
+    return label + '失败：' + (typeof msg === 'string' ? msg : JSON.stringify(msg));
+  }
+
+  async function adminPost(url, label, btn) {
+    if (!hasAdminToken()) {
+      _adminMsg(label + '需要管理员 Token，请到「设置 → 管理鉴权」填写', true);
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      var r = await fetchJSON(url, { method: 'POST', body: JSON.stringify({}) });
+      _adminMsg(_resultText(label, r, r.body), !r.ok);
+      if (r.ok) loadAll();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function generatePrediction(btn) { return adminPost('/api/prediction/predictions/generate', '生成今日预测', btn); }
+  function generateRecommendations(btn) { return adminPost('/api/prediction/recommendations/generate', '生成今日推荐', btn); }
+  function verifyToday(btn) { return adminPost('/api/prediction/verify', '校验今日预测', btn); }
+
+  async function exportDb(btn) {
+    if (!hasAdminToken()) {
+      _adminMsg('导出预测库需要管理员 Token，请到「设置 → 管理鉴权」填写', true);
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      var headers = {};
+      var t = localStorage.getItem('admin_token');
+      if (t) headers['Authorization'] = 'Bearer ' + t;
+      var resp = await fetch('/api/prediction/export', { headers: headers });
+      if (!resp.ok) {
+        var msg = 'HTTP ' + resp.status;
+        try { var j = await resp.json(); msg = (j && (j.detail || j.message)) || msg; } catch (e) { /* 非 JSON */ }
+        _adminMsg('导出预测库失败：' + msg, true);
+        return;
+      }
+      var blob = await resp.blob();
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      var today = cstDateStr();
+      a.href = url;
+      a.download = 'prediction_snapshot_' + today + '.db';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+      _adminMsg('预测库已导出（' + Math.max(1, Math.round(blob.size / 1024)) + ' KB）', false);
+    } catch (e) {
+      _adminMsg('导出预测库失败：' + (e && e.message ? e.message : '网络错误'), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function loadAll() {
+    ensureAdminBar();
     loadSessions();
     loadPrediction();
     loadAccuracy();
@@ -311,6 +421,11 @@
     loadAccuracy: loadAccuracy,
     loadAccuracyWeekly: loadAccuracyWeekly,
     collect: collect,
+    // 2026-12-27 M-04：管理员操作（生成/校验/导出）
+    generatePrediction: generatePrediction,
+    generateRecommendations: generateRecommendations,
+    verifyToday: verifyToday,
+    exportDb: exportDb,
   };
 
   if (document.readyState === 'loading') {

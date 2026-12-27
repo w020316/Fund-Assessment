@@ -6,7 +6,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from loguru import logger
 from pydantic import BaseModel, Field
 
@@ -339,6 +339,69 @@ async def analyze(req: AnalyzeRequest):
         )
 
 
+def _is_trading_day(now=None) -> bool:
+    """是否为 A 股交易日（当前口径：仅排除周末；法定节假日由上游数据自然缺省兜底）。
+
+    2026-12-27 P2-04：休市日（周末）扫描类端点不再让用户反复重试「请稍后重试」，
+    而是返回可区分的 non_trading_day + next_open_time，前端据此提示休市与下一开盘时间。
+    单测在 conftest 中强制为 True，避免测试结果依赖运行当天的星期。
+    """
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+    now = now or _dt.now(ZoneInfo("Asia/Shanghai"))
+    return now.weekday() < 5
+
+
+def _non_trading_day_detail(operation: str) -> dict[str, Any]:
+    """休市日扫描的 503 detail（错误码仍沿用 SCAN_DATA_UNAVAILABLE，保持既有契约）。"""
+    from datetime import datetime as _dt
+    from datetime import timedelta as _td
+    from zoneinfo import ZoneInfo
+    now = _dt.now(ZoneInfo("Asia/Shanghai"))
+    days_ahead = (7 - now.weekday()) % 7 or 7  # 周末 → 下一个周一
+    next_open = (now + _td(days=days_ahead)).replace(hour=9, minute=30, second=0, microsecond=0)
+    return {
+        "code": "SCAN_DATA_UNAVAILABLE",
+        "non_trading_day": True,
+        "message": (
+            f"今日休市（周末），{operation}暂无当日数据；"
+            f"下一交易日 {next_open:%Y-%m-%d %H:%M} 开盘后再试。"
+        ),
+        "retryable": True,
+        "next_open_time": next_open.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _holiday_snapshot(key: str, operation: str, response: Response) -> list:
+    """休市日（M-03，2026-12-27）：有最近交易日快照就回放（带 stale 头），没有才 503。
+
+    快照只来自真实成功扫描（见 src/core/scan_snapshot.py），前端据
+    X-Scan-Snapshot-Stale / X-Scan-Snapshot-Date 显式标注「最近交易日快照」。
+    """
+    from src.core import scan_snapshot
+
+    snap = scan_snapshot.load(key)
+    if snap and snap.get("data"):
+        response.headers["X-Scan-Snapshot-Date"] = str(snap.get("trade_date") or "")
+        response.headers["X-Scan-Snapshot-Stale"] = "1"
+        logger.info(
+            f"{operation} 休市日回放快照 trade_date={snap.get('trade_date')} count={snap.get('count')}"
+        )
+        return snap["data"]
+    raise HTTPException(status_code=503, detail=_non_trading_day_detail(operation))
+
+
+def _save_scan_snapshot(key: str, items) -> None:
+    """成功扫描后落盘最近快照（空结果不覆盖）。"""
+    from src.core import scan_snapshot
+
+    try:
+        if isinstance(items, list) and items:
+            scan_snapshot.save(key, items)
+    except Exception:  # noqa: BLE001 — 快照是增强能力，失败不影响主链路
+        logger.debug("scan snapshot save failed", exc_info=True)
+
+
 def _scan_unavailable(operation: str) -> HTTPException:
     """阶段二 R-13(2026-11-06):扫描失败必须显式 503, 不能返回 [] 冒充“今天没有机会”。"""
     return HTTPException(
@@ -423,6 +486,10 @@ async def _run_scan(operation: str, fn, key: str | None = None):
         key: 单飞键;缺省用 operation。不同操作互不阻塞。
     """
     global _scan_last_timeout
+    # 2026-12-27 P2-04：休市日直接给「休市 + 下一开盘时间」，不启动上游抓取、不进入冷却
+    if not _is_trading_day():
+        logger.info(f"{operation} 休市日跳过上游调用")
+        raise HTTPException(status_code=503, detail=_non_trading_day_detail(operation))
     remaining = _scan_cooldown_remaining()
     if remaining > 0:
         logger.info(f"{operation} 冷却中, 跳过上游调用(剩余 {remaining:.1f}s)")
@@ -452,7 +519,9 @@ async def _run_scan(operation: str, fn, key: str | None = None):
 # 配合 _run_scan 的进程内单飞, 单人刷也起不了第二个上游抓取。
 @router.get("/scan/new_high", response_model=list[NewHighItem])
 @limiter.limit("6/minute")
-async def scan_new_high(request: Request):
+async def scan_new_high(request: Request, response: Response):
+    if not _is_trading_day():
+        return _holiday_snapshot("new_high", "新高扫描", response)
     if not _HAS_STRATEGIES:
         top = []
         source_failed = False
@@ -485,6 +554,7 @@ async def scan_new_high(request: Request):
                 volume=s.get("volume") or 0.0,
                 amount=s.get("amount") or 0.0,
             ))
+        _save_scan_snapshot("new_high", [i.model_dump() for i in items])
         return items
     try:
         import akshare as ak
@@ -503,6 +573,7 @@ async def scan_new_high(request: Request):
                     volume=float(row.get("成交量", 0)),
                     amount=float(row.get("成交额", 0)),
                 ))
+        _save_scan_snapshot("new_high", [i.model_dump() for i in items])
         return items
     except HTTPException:
         # E-01: _run_scan 抛的是有明确语义的 503(超时/冷却),不能被下面的通用
@@ -516,18 +587,22 @@ async def scan_new_high(request: Request):
 
 @router.get("/scan/limit_up", response_model=list[LimitUpItem])
 @limiter.limit("6/minute")
-async def scan_limit_up(request: Request):
+async def scan_limit_up(request: Request, response: Response):
+    if not _is_trading_day():
+        return _holiday_snapshot("limit_up", "涨停扫描", response)
     if not _HAS_STRATEGIES:
         return []
     try:
         analyzer = LimitUpAnalyzer()
         # P1 修复(2026-07-30):同步方法包裹到线程池
         results = await _run_scan("涨停扫描", analyzer.scan_limit_up)
-        return [LimitUpItem(
+        items = [LimitUpItem(
             stock_code=r.stock_code, stock_name=r.stock_name, level=r.level.value,
             reason=r.reason.value, seal_time=r.seal_time, open_count=r.open_count,
             seal_volume=r.seal_volume, quality_score=r.quality_score,
         ) for r in results]
+        _save_scan_snapshot("limit_up", [i.model_dump() for i in items])
+        return items
     except HTTPException:
         # E-01: 保留 _run_scan 的超时/冷却语义(见 scan_new_high 同名处理)
         raise
@@ -539,20 +614,24 @@ async def scan_limit_up(request: Request):
 
 @router.get("/scan/cb", response_model=list[CBItem])
 @limiter.limit("6/minute")
-async def scan_cb(request: Request):
+async def scan_cb(request: Request, response: Response):
+    if not _is_trading_day():
+        return _holiday_snapshot("cb", "可转债扫描", response)
     if not _HAS_STRATEGIES:
         return []
     try:
         sniper = CBT0Sniper()
         # P1 修复(2026-07-30):同步方法包裹到线程池
         results = await _run_scan("可转债扫描", sniper.scan_cb_opportunities)
-        return [CBItem(
+        items = [CBItem(
             cb_code=r.cb_code, cb_name=r.cb_name, stock_code=r.stock_code,
             stock_name=r.stock_name, cb_price=r.cb_price, stock_price=r.stock_price,
             conversion_price=r.conversion_price, conversion_value=r.conversion_value,
             premium_rate=r.premium_rate, is_limit_up=r.is_limit_up,
             volume_ratio=r.volume_ratio, turnover_rate=r.turnover_rate,
         ) for r in results]
+        _save_scan_snapshot("cb", [i.model_dump() for i in items])
+        return items
     except HTTPException:
         # E-01: 保留 _run_scan 的超时/冷却语义(见 scan_new_high 同名处理)
         raise

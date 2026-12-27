@@ -189,21 +189,23 @@ def test_qf_nav_covers_20_pages_including_the_three_missing_from_stage5_map():
         )
 
 
-def test_stage5_page_map_still_has_only_17_keys_and_was_not_modified():
-    """PRD §1.4 硬约束「不动 STAGE5_PAGE_MAP」：它仍应是 17 键（缺 3 页是既存缺陷）。
+def test_stage5_page_map_covers_all_20_pages():
+    """2026-12-27 P1-02 有意契约变更：3 页并入 STAGE5_PAGE_MAP（此前为 17 键，由 QF_NAV 兜住）。
 
-    本断言不是"要求缺页"，而是锁住「本轮没有偷偷改映射」这一事实：
-    如果下一轮把 3 页并入映射，这条会红 —— 那时应同时删除设计文档 §16 的登记项，
-    属于有意的契约变更，不应该被无意触发。
+    并入后映射表是 20 个二级页的唯一真源：盯盘/风险 → hud-holdings，策略进化 → hud-strategy。
+    包装器（stage6-portfolio.js / evolution.js）仍需自行激活页面，但已改为调用 qfSetPageHash 同步 hash。
     """
     html = _index()
     start = html.index("const STAGE5_PAGE_MAP = {")
     end = html.index("};", start)
     block = html[start:end]
     keys = re.findall(r"^\s*'?([\w-]+)'?:\s*\{\s*parent:", block, re.M)
-    assert len(keys) == 17, f"STAGE5_PAGE_MAP 应为 17 键（3 页缺失由 QF_NAV 兜住），实际 {len(keys)}"
+    assert len(keys) == 20, f"STAGE5_PAGE_MAP 应覆盖全部 20 个二级页，实际 {len(keys)}"
     for pid in PAGES_MISSING_IN_STAGE5_MAP:
-        assert pid not in keys, f"{pid} 意外出现在 STAGE5_PAGE_MAP，需同步更新 design §16 登记"
+        assert pid in keys, f"{pid} 必须出现在 STAGE5_PAGE_MAP（P1-02 深链刷新丢页）"
+    assert re.search(r"watchboard:\s*\{\s*parent:\s*'hud-holdings'\s*\}", block)
+    assert re.search(r"risk:\s*\{\s*parent:\s*'hud-holdings'\s*\}", block)
+    assert re.search(r"evolution:\s*\{\s*parent:\s*'hud-strategy'\s*\}", block)
 
 
 # ---------------------------------------------------------------- 无 innerHTML

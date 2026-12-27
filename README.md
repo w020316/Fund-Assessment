@@ -101,6 +101,9 @@ cp .env.example .env
 - `LY77625_API_KEY` — 第三方免费模型站 ly.77625.xyz(OpenAI 兼容,可用性不保证,仅作最后一档兜底)
 - `TUSHARE_TOKEN` — Tushare 数据源
 - `ADMIN_TOKEN` — 写/交易端点鉴权。**生产环境必须设置**（缺省时写端点返回 503）；本地开发由启动脚本注入 `APP_ENV=dev` 放行，**仅限本地回环使用**，不可用于任何对外可访问的部署。
+- `READONLY_TOKENS`（可选，逗号分隔）— 只读/体验令牌：访客可 GET 原本需要 `ADMIN_TOKEN` 的只读接口（持仓、风险、盯盘、交易记录等），任何写操作与全库导出（`/api/prediction/export`）一律 403。不配置则关闭。
+- `SCAN_SNAPSHOT_DIR`（可选）— 策略扫描最近成功快照的落盘目录（默认 `data/scan_snapshots`）；休市日回放该快照并标注「最近交易日快照」。
+- `PORTFOLIO_SCAN_KEY`（可选）— 设置后可在「设置 → Webhook 手动扫描」用对应 `X-Api-Key` 触发 `/api/portfolio/webhook/scan`。
 
 ### 3. 启动服务
 

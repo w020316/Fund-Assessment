@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import secrets
 
-from fastapi import Header, HTTPException, status
+from fastapi import Header, HTTPException, Request, status
 from loguru import logger
 
 from src.utils.config import settings
@@ -69,7 +69,38 @@ def _is_production() -> bool:
     return os.getenv("APP_ENV", "production").lower() != "dev"
 
 
-def require_admin(authorization: str | None = Header(default=None)) -> None:
+def _get_readonly_tokens() -> list[str]:
+    """只读/体验令牌（2026-12-27，M-05/M-06 轻量多角色）。
+
+    环境变量 ``READONLY_TOKENS``（逗号分隔，兼容单值 ``READONLY_TOKEN``）。
+    持有只读令牌的访客可以 GET 原本需要 ADMIN_TOKEN 的只读接口，但任何写操作
+    （POST/PUT/PATCH/DELETE）一律 403；导出全库的 GET 端点同样拒绝。
+
+    安全边界：
+    - 只读令牌只能读，不能下单、改配置、写日志、触发采集/扫描；
+    - 与管理员令牌各自独立配置，未配置时该能力关闭；
+    - 比较使用 secrets.compare_digest，与管理员令牌同等待遇。
+    """
+    tokens: list[str] = []
+    for raw in (os.getenv("READONLY_TOKENS", ""), os.getenv("READONLY_TOKEN", "")):
+        if not raw:
+            continue
+        for part in raw.split(","):
+            part = part.strip()
+            if part and part not in tokens:
+                tokens.append(part)
+    return tokens
+
+
+def _token_matches(token: str, expected: list[str]) -> bool:
+    return any(secrets.compare_digest(token, exp) for exp in expected)
+
+
+# 只读令牌也不放行的 GET 路径前缀（导出类接口返回整库字节流，含全部历史数据）
+_READONLY_DENY_PREFIXES = ("/api/prediction/export",)
+
+
+def require_admin(request: Request, authorization: str | None = Header(default=None)) -> None:
     """FastAPI 依赖: 校验管理员令牌。
 
     用法:
@@ -80,6 +111,7 @@ def require_admin(authorization: str | None = Header(default=None)) -> None:
     - 生产环境(APP_ENV != "dev")未配置 ADMIN_TOKEN → 抛 503(fail-closed,配置缺失属服务不可用)
     - 开发环境(APP_ENV == "dev")未配置 ADMIN_TOKEN → 放行但 warning
     - 已配置但请求未携带/不匹配 → 抛 401
+    - 持有 READONLY_TOKENS 中的只读令牌：仅 GET/HEAD/OPTIONS 放行，写操作 403
     """
     expected = _get_admin_tokens()
     if not expected:
@@ -120,7 +152,23 @@ def require_admin(authorization: str | None = Header(default=None)) -> None:
         )
 
     # 使用 secrets.compare_digest 防止时序攻击；多令牌时逐个比对，任一匹配即通过
-    if not any(secrets.compare_digest(token, exp) for exp in expected):
+    if _token_matches(token, expected):
+        return
+
+    # 2026-12-27 M-05/M-06：只读/体验令牌 —— GET 放行，写操作 403
+    readonly = _get_readonly_tokens()
+    if readonly and _token_matches(token, readonly):
+        method = (getattr(request, "method", "") or "GET").upper()
+        path = getattr(getattr(request, "url", None), "path", "") or ""
+        if method in ("GET", "HEAD", "OPTIONS") and not path.startswith(_READONLY_DENY_PREFIXES):
+            return
+        logger.info(f"只读令牌被拒绝: {method} {path}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="只读令牌仅可查看，不能执行写操作或导出全库数据",
+        )
+
+    if not _token_matches(token, expected):
         # 安全修复(2026-10-26):原日志记录 `prefix={token[:4]}`，会把攻击者尝试的令牌
         # 前 4 位写进日志。日志常被转发到第三方平台、也常被截图贴到工单里，
         # 这等于给爆破提供了逐步逼近的反馈，且泄露了「用户可能输错的那个令牌」片段。

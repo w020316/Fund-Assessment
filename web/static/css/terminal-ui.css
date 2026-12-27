@@ -1337,6 +1337,9 @@ tr:hover td { background: var(--qf-panel-hover); }
 }
 .cl-legend i { display: inline-block; width: 12px; height: 2px; margin-right: 4px; vertical-align: middle; }
 .cl-lg-stroke { background: #E8C46A; }
+/* 2026-12-27 M-01：线段（比笔更粗的深色折线，叠加在笔之上） */
+.cl-segment { fill: none; stroke: #FF8A3D; stroke-width: 2.8; stroke-linejoin: round; stroke-linecap: round; opacity: .95; }
+.cl-lg-segment { background: #FF8A3D; height: 3px; }
 .cl-lg-pivot { background: rgba(90, 200, 250, .7); }
 .cl-lg-up { background: var(--qf-sem-up); }
 .cl-lg-down { background: var(--qf-sem-down); }

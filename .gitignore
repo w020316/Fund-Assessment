@@ -33,6 +33,8 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
+# 策略扫描快照（运行时产物，休市日回放用；默认目录 data/scan_snapshots）
+data/scan_snapshots/
 
 # 测试产物
 .coverage

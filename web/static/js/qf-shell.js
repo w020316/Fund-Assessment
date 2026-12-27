@@ -84,7 +84,7 @@
     return 'is-flat';
   }
 
-  /* ---- 2. 导航数据模型 QF_NAV（20 个二级页；STAGE5_PAGE_MAP 缺 watchboard/risk/evolution） ---- */
+  /* ---- 2. 导航数据模型 QF_NAV（20 个二级页；2026-12-27 起 STAGE5_PAGE_MAP 亦已补齐 20 键） ---- */
   window.QF_NAV = window.QF_NAV || {
     version: 1,
     groups: [
@@ -441,7 +441,12 @@
     var startPage = 'workbench';
     try {
       var hash = (window.location.hash || '').replace(/^#/, '');
-      if (hash && NAV.byId[resolvePageId(hash)]) startPage = hash;
+      if (hash && NAV.byId[resolvePageId(hash)]) {
+        startPage = resolvePageId(hash);
+      } else if (hash) {
+        /* 2026-12-27 P1-02：非法 hash 规范化回工作台，不留在地址栏 */
+        try { window.history.replaceState(null, '', '#workbench'); } catch (e1) { /* 忽略 */ }
+      }
     } catch (e) { /* 忽略 */ }
     sync(startPage);
     QF.shell.booted = true;
@@ -452,7 +457,23 @@
      ========================================================================== */
   var flyoutEl = null;
   var flyoutTimer = 0;
+  var flyoutCloseTimer = 0;
   var flyoutGroup = '';
+  /* 2026-12-27 P0-02：关闭延迟(hover intent)。原实现 sidebar.mouseleave 立即 close()，
+     鼠标从侧栏移向浮层的那一帧浮层就隐藏，鼠标用户永远点不到二级菜单项。 */
+  var FLYOUT_CLOSE_DELAY_MS = 220;
+
+  function cancelFlyoutClose() {
+    if (flyoutCloseTimer) { clearTimeout(flyoutCloseTimer); flyoutCloseTimer = 0; }
+  }
+
+  function scheduleFlyoutClose() {
+    cancelFlyoutClose();
+    flyoutCloseTimer = setTimeout(function () {
+      flyoutCloseTimer = 0;
+      QF.flyout.close();
+    }, FLYOUT_CLOSE_DELAY_MS);
+  }
 
   function ensureFlyout() {
     if (flyoutEl) return flyoutEl;
@@ -461,8 +482,8 @@
     flyoutEl.hidden = true;
     flyoutEl.setAttribute('role', 'menu');
     flyoutEl.setAttribute('aria-label', '二级页面');
-    flyoutEl.addEventListener('mouseenter', function () { clearTimeout(flyoutTimer); });
-    flyoutEl.addEventListener('mouseleave', function () { QF.flyout.close(); });
+    flyoutEl.addEventListener('mouseenter', function () { cancelFlyoutClose(); });
+    flyoutEl.addEventListener('mouseleave', function () { scheduleFlyoutClose(); });
     document.body.appendChild(flyoutEl);
     return flyoutEl;
   }
@@ -473,8 +494,10 @@
     /* S9-17: 实测尺寸定位, 固定 240px 估高在 item 多时底部溢出视口 */
     var w = flyoutEl.offsetWidth || 220;
     var h = flyoutEl.offsetHeight || 240;
-    var left = r.right + 6;
-    if (left + w > window.innerWidth - 8) left = Math.max(8, r.left - w - 6);
+    /* 2026-12-27 P0-02：浮层紧贴侧栏，不再留 6px 空隙（否则鼠标跨过空隙时
+       落点既不在侧栏也不在浮层，浮层已关闭）。翻到左侧时同样贴边。 */
+    var left = r.right;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, r.left - w);
     var top = r.top;
     if (top + h > window.innerHeight - 8) top = window.innerHeight - h - 8;
     flyoutEl.style.left = Math.round(Math.max(8, left)) + 'px';
@@ -487,12 +510,18 @@
     sidebar.addEventListener('mouseover', function (e) {
       var item = e.target && e.target.closest ? e.target.closest('.nav-item') : null;
       if (!item || !sidebar.contains(item)) return;
+      cancelFlyoutClose();
       QF.flyout.open(item.getAttribute('data-page'), item);
     });
-    sidebar.addEventListener('mouseleave', function () { QF.flyout.close(); });
+    sidebar.addEventListener('mouseleave', function () {
+      /* 浮层还没真正出现（仍在 150ms 延迟中）就直接取消打开，避免鼠标离开后浮层"迟到"弹出 */
+      if (!flyoutEl || flyoutEl.hidden) { clearTimeout(flyoutTimer); return; }
+      scheduleFlyoutClose();
+    });
     sidebar.addEventListener('focusin', function (e) {
       var item = e.target && e.target.closest ? e.target.closest('.nav-item') : null;
       if (!item) return;
+      cancelFlyoutClose();
       QF.flyout.open(item.getAttribute('data-page'), item);
     });
     sidebar.addEventListener('focusout', function (e) {
@@ -504,6 +533,12 @@
       if (e.key === 'Escape' && flyoutEl && !flyoutEl.hidden) QF.flyout.close();
     }, true);
     window.addEventListener('resize', function () { QF.flyout.close(); });
+    /* 点击浮层之外的任意位置也收起（触屏/点击展开后不悬停时用得到） */
+    document.addEventListener('pointerdown', function (e) {
+      if (!flyoutEl || flyoutEl.hidden) return;
+      if (flyoutEl.contains(e.target) || (sidebar.contains && sidebar.contains(e.target))) return;
+      QF.flyout.close();
+    }, true);
   };
 
   QF.flyout.open = function (groupId, anchorEl) {
@@ -511,10 +546,11 @@
     if (!g) return;
     var el = ensureFlyout();
     clearTimeout(flyoutTimer);
+    cancelFlyoutClose();
     flyoutTimer = setTimeout(function () {
       flyoutGroup = groupId;
       clear(el);
-      el.appendChild(mk('span', 'qf-flyout__title', g.label + ' · 二级页'));
+      el.appendChild(mk('span', 'qf-flyout__title', g.label + ' · 二级页（点击进入）'));
       var activePage = currentPageId();
       g.items.forEach(function (it) {
         var btn = mk('button', 'qf-flyout__item' + (it.id === activePage ? ' is-active' : ''), '');
@@ -540,6 +576,7 @@
 
   QF.flyout.close = function () {
     clearTimeout(flyoutTimer);
+    cancelFlyoutClose();
     if (!flyoutEl || flyoutEl.hidden) return;
     flyoutEl.hidden = true;
     flyoutGroup = '';

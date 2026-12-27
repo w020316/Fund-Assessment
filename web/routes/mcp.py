@@ -163,7 +163,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_chanlun_structure",
-        "description": "简化缠论结构：分型/笔/中枢/MACD 面积背驰/买卖点观察（未实现线段与级别递归）。",
+        "description": "简化缠论结构：分型/笔/线段（笔破坏法）/笔与线段两级中枢/MACD 面积背驰/买卖点观察（未实现走势类型分解与区间套）。",
         "inputSchema": {
             "type": "object",
             "properties": {

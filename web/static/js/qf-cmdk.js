@@ -198,7 +198,16 @@
 
     var pool = [];
     if (!raw) {
+      /* 2026-12-27 P1-06：首次访问没有最近记录，原来直接返回空池 → 一打开就显示
+         「没有匹配的页面或标的」。空查询无最近记录时回退展示全部页面（`>` 前缀只列资产）。 */
       pool = recentItems();
+      if (!pool.length) {
+        /* 无最近记录：回退展示全部页面（不按分组限流，20 个页面全部可点） */
+        if (prefix === 'asset') {
+          return allSources().filter(function (it) { return it.group !== '页面'; });
+        }
+        return navPages();
+      }
       return groupLimit(pool, raw);
     }
     pool = allSources();
@@ -301,7 +310,7 @@
     clear(el.list);
 
     if (!items.length) {
-      var empty = mk('div', 'qf-cmdk__empty', '没有匹配的页面或标的，试试输入 6 位股票代码');
+      var empty = mk('div', 'qf-cmdk__empty', '没有匹配的页面或标的。可输入关键词检索，或按 / 仅看页面、> 仅看持仓与自选');
       empty.setAttribute('role', 'status');
       el.list.appendChild(empty);
       if (el.input) el.input.setAttribute('aria-activedescendant', '');
