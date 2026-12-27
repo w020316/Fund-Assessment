@@ -436,6 +436,8 @@
 
   function boot() {
     mountAll();
+    // 直接以 #config 深链进入时不会触发 switchPage 包装，这里主动拉一次 LLM 路由状态
+    try { loadLlmHealth(); } catch (e) { /* 忽略 */ }
     patchTradeHistory();
     patchFundAnalyzeSteps();
     patchSkillsCategories();
